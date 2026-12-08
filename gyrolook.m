@@ -667,7 +667,7 @@ static volatile int g_dragging = 0;
     UIView *sup = v.superview;
     CGPoint t = [g translationInView:sup];
     v.center = CGPointMake(v.center.x + t.x, v.center.y + t.y);
-    [g setTranslation:CGPointZero inView:sup];
+    [g setTranslation:CGPointMake(0, 0) inView:sup];
     g_dragging = 1;
     if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
