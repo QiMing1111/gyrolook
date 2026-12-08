@@ -409,6 +409,15 @@ static void load_config(void) {
         else if ([vm isEqualToString:@"half"]) g_vehicleMode = 1;
         else g_vehicleMode = 0;
     }
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:@"gyroLookEnabled"])     g_on      = [ud boolForKey:@"gyroLookEnabled"];
+    if ([ud objectForKey:@"gyroLookInvertX"])     g_invertX = [ud boolForKey:@"gyroLookInvertX"];
+    if ([ud objectForKey:@"gyroLookInvertY"])     g_invertY = [ud boolForKey:@"gyroLookInvertY"];
+    if ([ud objectForKey:@"gyroLookSensitivity"]) {
+        double v = [ud doubleForKey:@"gyroLookSensitivity"];
+        if (v > 1.0 && v < 5000.0) g_sens = v;
+    }
+
     gl_log(@"[gyrolook] cfg: on=%d sens=%.1f invX=%d invY=%d dz=%.3f sm=%.2f flt=%.2f max=%.1f veh=%d",
            (int)g_on, g_sens, (int)g_invertX, (int)g_invertY, g_deadzone, g_smoothing, g_fRate, g_maxPerFrame, g_vehicleMode);
 }
