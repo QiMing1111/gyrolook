@@ -1,0 +1,16 @@
+name: runner-probe
+on:
+  workflow_dispatch:
+jobs:
+  mac13:
+    runs-on: macos-13
+    steps: [{run: "sw_vers"}]
+  mac14:
+    runs-on: macos-14
+    steps: [{run: "sw_vers"}]
+  mac15:
+    runs-on: macos-15
+    steps: [{run: "sw_vers"}]
+  maclatest:
+    runs-on: macos-latest
+    steps: [{run: "sw_vers"}]
