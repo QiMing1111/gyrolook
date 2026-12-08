@@ -75,6 +75,7 @@ static double g_yaw   = 0.0;   // 累积：绕世界竖直轴
 static double g_pitch = 0.0;   // 累积：绕屏幕水平轴
 static double g_lastT = 0.0;
 
+static double g_lastFrameCall = 0;   // 最后一次 TouchLookTake 调用时间（判断是否在游戏里）
 static volatile int g_inVehicle = 0;   // 0=步行, 1=在载具里
 static int    g_vehicleMode = 0;       // 0=载具内不叠加 1=减半 2=照常
 static double g_deadzone = 0.03;       // 角速度死区(rad/s)：约 1.7°/s，滤抖不动手
@@ -219,6 +220,7 @@ static void fps_tick(void) {
 #pragma mark - 取走增量
 
 static int hook_LookTake(float *x, float *y) {
+    g_lastFrameCall = CFAbsoluteTimeGetCurrent();
     fps_tick();
     if (!g_orig || (void *)g_orig == (void *)hook_LookTake) return 0;   // 保险丝
     int ret = g_orig(x, y);                   // 先让游戏拿到它自己那份
@@ -640,6 +642,147 @@ static void ui_sync_values(void) {
     } @catch (NSException *e) {}
 }
 
+
+#pragma mark - 浮层设置面板（只依赖公开 API）
+
+static UIWindow *g_panelWin = nil;
+static UIView   *g_panelBox = nil;
+static UISwitch *g_swEnable = nil, *g_swInvX = nil, *g_swInvY = nil;
+static UISlider *g_slSens = nil;
+static UILabel  *g_lbSens = nil, *g_lbFps = nil;
+static BOOL      g_panelBuilt = NO;
+
+static UILabel *gl_label(CGRect r, CGFloat size, UIColor *c) {
+    UILabel *l = [[UILabel alloc] initWithFrame:r];
+    l.font = [UIFont systemFontOfSize:size weight:UIFontWeightMedium];
+    l.textColor = c;
+    l.backgroundColor = [UIColor clearColor];
+    return l;
+}
+
+static void panel_apply(void) {
+    if (!g_swEnable) return;
+    g_on      = g_swEnable.isOn;
+    g_invertX = g_swInvX.isOn;
+    g_invertY = g_swInvY.isOn;
+    g_sens    = g_slSens.value;
+    g_lbSens.text = [NSString stringWithFormat:@"灵敏度   %.0f", g_sens];
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setBool:g_on        forKey:@"gyroLookEnabled"];
+    [d setBool:g_invertX   forKey:@"gyroLookInvertX"];
+    [d setBool:g_invertY   forKey:@"gyroLookInvertY"];
+    [d setDouble:g_sens    forKey:@"gyroLookSensitivity"];
+}
+
+static void panel_toggle(void) {
+    if (!g_panelWin) return;
+    BOOL show = g_panelWin.hidden;
+    g_panelWin.hidden = !show;
+    if (show) {
+        g_swEnable.on = g_on;
+        g_swInvX.on   = g_invertX;
+        g_swInvY.on   = g_invertY;
+        g_slSens.value = (float)g_sens;
+        g_lbSens.text = [NSString stringWithFormat:@"灵敏度   %.0f", g_sens];
+    }
+}
+
+static void panel_build(UIWindowScene *scene) {
+    if (g_panelBuilt || !scene) return;
+    g_panelBuilt = YES;
+
+    CGRect scr = scene.coordinateSpace.bounds;
+    g_panelWin = [[UIWindow alloc] initWithWindowScene:scene];
+    g_panelWin.frame = scr;
+    g_panelWin.windowLevel = UIWindowLevelAlert + 1;
+    g_panelWin.backgroundColor = [UIColor clearColor];
+    g_panelWin.rootViewController = [[UIViewController alloc] init];
+
+    UIView *root = g_panelWin.rootViewController.view;
+    root.backgroundColor = [UIColor clearColor];
+
+    // 侧边小齿轮按钮
+    UIButton *gear = [UIButton buttonWithType:UIButtonTypeSystem];
+    gear.frame = CGRectMake(scr.size.width - 54, scr.size.height / 2 - 22, 44, 44);
+    [gear setTitle:@"⚙" forState:UIControlStateNormal];
+    gear.titleLabel.font = [UIFont systemFontOfSize:28];
+    gear.tintColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+    gear.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.28];
+    gear.layer.cornerRadius = 22;
+    [gear addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { panel_toggle(); }]
+        forControlEvents:UIControlEventTouchUpInside];
+    [root addSubview:gear];
+
+    // 面板
+    CGFloat w = 340, h = 300;
+    g_panelBox = [[UIView alloc] initWithFrame:CGRectMake((scr.size.width - w)/2,
+                                                         (scr.size.height - h)/2, w, h)];
+    g_panelBox.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.96];
+    g_panelBox.layer.cornerRadius = 18;
+    g_panelBox.layer.borderWidth = 1;
+    g_panelBox.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.10].CGColor;
+    [root addSubview:g_panelBox];
+
+    CGFloat y = 18;
+    UILabel *title = gl_label(CGRectMake(20, y, w - 40, 26), 18, [UIColor whiteColor]);
+    title.text = @"陀螺仪视角";
+    [g_panelBox addSubview:title];
+    y += 34;
+
+    UIColor *dim = [UIColor colorWithWhite:0.75 alpha:1.0];
+    UILabel *l1 = gl_label(CGRectMake(20, y + 4, 120, 24), 15, dim); l1.text = @"启用";
+    g_swEnable = [[UISwitch alloc] initWithFrame:CGRectMake(w - 71, y, 51, 31)];
+    [g_swEnable addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { panel_apply(); }]
+         forControlEvents:UIControlEventValueChanged];
+    [g_panelBox addSubview:l1]; [g_panelBox addSubview:g_swEnable];
+    y += 44;
+
+    g_lbSens = gl_label(CGRectMake(20, y, w - 40, 24), 15, dim);
+    g_lbSens.text = [NSString stringWithFormat:@"灵敏度   %.0f", g_sens];
+    [g_panelBox addSubview:g_lbSens];
+    y += 28;
+
+    g_slSens = [[UISlider alloc] initWithFrame:CGRectMake(20, y, w - 40, 31)];
+    g_slSens.minimumValue = 20; g_slSens.maximumValue = 200;
+    g_slSens.value = (float)g_sens;
+    [g_slSens addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { panel_apply(); }]
+        forControlEvents:UIControlEventValueChanged];
+    [g_panelBox addSubview:g_slSens];
+    y += 44;
+
+    UILabel *l2 = gl_label(CGRectMake(20, y + 4, 140, 24), 15, dim); l2.text = @"左右反转";
+    g_swInvX = [[UISwitch alloc] initWithFrame:CGRectMake(w - 71, y, 51, 31)];
+    [g_swInvX addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { panel_apply(); }]
+         forControlEvents:UIControlEventValueChanged];
+    [g_panelBox addSubview:l2]; [g_panelBox addSubview:g_swInvX];
+    y += 40;
+
+    UILabel *l3 = gl_label(CGRectMake(20, y + 4, 140, 24), 15, dim); l3.text = @"上下反转";
+    g_swInvY = [[UISwitch alloc] initWithFrame:CGRectMake(w - 71, y, 51, 31)];
+    [g_swInvY addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { panel_apply(); }]
+         forControlEvents:UIControlEventValueChanged];
+    [g_panelBox addSubview:l3]; [g_panelBox addSubview:g_swInvY];
+    y += 44;
+
+    g_lbFps = gl_label(CGRectMake(20, y, w - 40, 22), 13, [UIColor colorWithWhite:0.6 alpha:1]);
+    g_lbFps.text = @"—";
+    [g_panelBox addSubview:g_lbFps];
+
+    g_panelWin.hidden = NO;
+}
+
+static void panel_tick(void) {
+    if (!g_panelWin) return;
+    double now = CFAbsoluteTimeGetCurrent();
+    BOOL inGame = (g_lastFrameCall > 0) && (now - g_lastFrameCall < 3.0);
+    if (inGame && !g_panelWin.hidden) g_panelWin.hidden = YES;
+    if (!inGame && g_panelWin.hidden && g_lbFps) { /* 保持隐藏，由齿轮决定 */ }
+    if (g_lbFps) {
+        g_lbFps.text = [NSString stringWithFormat:@"当前  %.0f fps   内存  %.0f MB",
+                        g_fpsWins ? g_fpsSum / g_fpsWins : 0.0, gl_footprint_mb()];
+    }
+}
+
 #pragma mark - 启动
 
 __attribute__((constructor))
@@ -663,13 +806,23 @@ static void gyrolook_init(void) {
     install_hook();
     start_motion();
     start_vehicle_watch();
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if ([sc isKindOfClass:[UIWindowScene class]] && sc.activationState == UISceneActivationStateForegroundActive) {
+                panel_build((UIWindowScene *)sc);
+                break;
+            }
+        }
+    });
     if (g_uiProbe) install_ui_probe();
     dispatch_source_t t2 = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                   dispatch_get_main_queue());
     if (t2) {
         dispatch_source_set_timer(t2, dispatch_time(DISPATCH_TIME_NOW, 0),
                                   1000ull * NSEC_PER_MSEC, 200ull * NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(t2, ^{ ui_sync_values(); ui_tick(); });
+        dispatch_source_set_event_handler(t2, ^{ ui_sync_values(); ui_tick(); panel_tick(); });
         dispatch_resume(t2);
     }
     gl_log(@"[gyrolook] up: build=%s probe=%d on=%d sens=%.2f invertY=%d os=%@",
