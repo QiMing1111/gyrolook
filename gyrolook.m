@@ -223,10 +223,6 @@ static void fps_tick(void) {
 
 static int hook_LookTake(float *x, float *y) {
     g_lastFrameCall = CFAbsoluteTimeGetCurrent();
-    if (g_panelWin && !g_panelWin.hidden) {      // 一进游戏就把浮层收掉
-        g_panelWin.hidden = YES;
-        g_panelBox.hidden = YES;
-    }
     fps_tick();
     if (!g_orig || (void *)g_orig == (void *)hook_LookTake) return 0;   // 保险丝
     int ret = g_orig(x, y);                   // 先让游戏拿到它自己那份
@@ -526,11 +522,36 @@ static NSArray<UIWindow *> *gl_windows(void) {
 static void ui_dump_settings(id vc);
 static void ui_inject_rows(id vc);
 
+static void (*g_origLaunch)(id, SEL, id);
+static void (*g_origVDA)(id, SEL, BOOL);
+
+static void gl_launch(id self, SEL _cmd, id sender) {
+    if (g_panelWin) { g_panelWin.hidden = YES; if (g_panelBox) g_panelBox.hidden = YES; }   // 主线程
+    gl_log(@"[panel] hidden (game launching)");
+    if (g_origLaunch) g_origLaunch(self, _cmd, sender);
+}
+
+static void gl_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (g_origVDA) g_origVDA(self, _cmd, animated);
+    if (g_panelWin) g_panelWin.hidden = NO;                                                // 回到启动器
+    gl_log(@"[panel] shown (launcher appeared)");
+}
+
 static void install_ui_probe(void) {
     Class c = NSClassFromString(@"MPLauncherViewController");
     if (!c) { gl_log(@"[ui] MPLauncherViewController not found"); return; }
     gl_log(@"[ui] launcher class found: %@", NSStringFromClass(c));
-    gl_log(@"[ui] probe installed on %@", NSStringFromClass(c));
+
+    Method ml = class_getInstanceMethod(c, @selector(launch:));
+    if (ml) {
+        g_origLaunch = (void (*)(id, SEL, id))method_setImplementation(ml, (IMP)gl_launch);
+        gl_log(@"[ui] hooked launch:");
+    }
+    Method mv = class_getInstanceMethod(c, @selector(viewDidAppear:));
+    if (mv) {
+        g_origVDA = (void (*)(id, SEL, BOOL))method_setImplementation(mv, (IMP)gl_viewDidAppear);
+        gl_log(@"[ui] hooked viewDidAppear:");
+    }
 }
 
 
@@ -762,7 +783,7 @@ static void panel_layout(void) {
             g_gear.frame = CGRectMake(c.x - gw/2, c.y - gw/2, gw, gw);   // 用户拖过的位置（已钳制）
         } else {
             // 默认：右上角图标行下方，再往左 138pt（约 4cm）
-            g_gear.frame = CGRectMake(b.size.width - safe.right - gw - 154, safe.top + 64, gw, gw);
+            g_gear.frame = CGRectMake(b.size.width - safe.right - gw - 154, safe.top + 46, gw, gw);
         }
     }
     if (g_panelBox) {
