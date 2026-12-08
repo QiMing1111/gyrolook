@@ -75,6 +75,14 @@ static double g_yaw   = 0.0;   // 累积：绕世界竖直轴
 static double g_pitch = 0.0;   // 累积：绕屏幕水平轴
 static double g_lastT = 0.0;
 
+static volatile int g_inVehicle = 0;   // 0=步行, 1=在载具里
+static int    g_vehicleMode = 0;       // 0=载具内不叠加 1=减半 2=照常
+static double g_deadzone = 0.02;       // 每帧低于这个弧度就丢弃（防手抖）
+static double g_smoothing = 0.35;      // 0=不平滑 1=完全跟手
+static double g_maxPerFrame = 20.0;    // 单帧限幅，和游戏自身量级一致
+static BOOL   g_invertX = NO;
+static double g_sAccX = 0, g_sAccY = 0; // 平滑状态
+
 static BOOL   g_on      = YES;
 static BOOL   g_probe   = NO;
 static BOOL   g_invertY = NO;
@@ -154,6 +162,7 @@ static int hook_LookTake(float *x, float *y) {
     }
 
     if (!g_on || !x || !y) return ret;
+    if (g_inVehicle && g_vehicleMode == 0) return ret;   // 载具里让位给"转向陀螺仪"
 
     double cy, cp;
     os_unfair_lock_lock(&g_lock);
@@ -161,14 +170,21 @@ static int hook_LookTake(float *x, float *y) {
     cp = g_pitch; g_pitch = 0.0;
     os_unfair_lock_unlock(&g_lock);
 
-    if (cy == 0.0 && cp == 0.0) return ret;
+    if (fabs(cy) < g_deadzone) cy = 0.0;     // 死区：手抖不触发
+    if (fabs(cp) < g_deadzone) cp = 0.0;
+    if (cy == 0.0 && cp == 0.0) { g_sAccX = 0.0; g_sAccY = 0.0; return ret; }
 
-    float addX = (float)(cy * g_sens);
-    float addY = (float)(cp * g_sens * (g_invertY ? -1.0 : 1.0));
+    g_sAccX += g_smoothing * (cy - g_sAccX);   // 一阶低通
+    g_sAccY += g_smoothing * (cp - g_sAccY);
+
+    double scale = g_sens;
+    if (g_inVehicle && g_vehicleMode == 1) scale *= 0.5;
+
+    float addX = (float)(g_sAccX * scale * (g_invertX ? -1.0 : 1.0));
+    float addY = (float)(g_sAccY * scale * (g_invertY ? -1.0 : 1.0));
     if (!isfinite(addX) || !isfinite(addY)) return ret;
 
-    // 单帧限幅，甩手时不至于视角瞬移
-    const float LIM = 25.0f;
+    float LIM = (float)g_maxPerFrame;          // 单帧限幅，甩手不瞬移
     if (addX >  LIM) addX =  LIM;   if (addX < -LIM) addX = -LIM;
     if (addY >  LIM) addY =  LIM;   if (addY < -LIM) addY = -LIM;
 
@@ -238,6 +254,117 @@ static void install_hook(void) {
     gl_log(@"[gyrolook] rebound %zu slot(s) in main image", total);
 }
 
+
+#pragma mark - 配置文件（Documents/gyrolook.cfg，改完重启 App 生效）
+
+static NSString *cfg_path(void) {
+    NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    return [(docs.count ? docs[0] : @"/tmp") stringByAppendingPathComponent:@"gyrolook.cfg"];
+}
+
+static double cfg_d(NSDictionary *d, NSString *k, double def) {
+    NSString *v = d[k]; return v ? [v doubleValue] : def;
+}
+
+static void load_config(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *p = cfg_path();
+    if (![fm fileExistsAtPath:p]) {
+        NSString *def = @"# gyrolook: 改完这些数字，存盘，重启游戏生效\n"
+                         "# enabled       1=开 0=关\n"
+                         "enabled=1\n"
+                         "# sensitivity   越大转得越快（先试 80~150）\n"
+                         "sensitivity=100\n"
+                         "# invert_x / invert_y  方向反了就改成 1\n"
+                         "invert_x=0\n"
+                         "invert_y=0\n"
+                         "# deadzone      手抖阈值，卡顿/漂就加大（0.01~0.05）\n"
+                         "deadzone=0.02\n"
+                         "# smoothing     0.2=很顺但有点拖, 0.6=跟手但可能抖\n"
+                         "smoothing=0.35\n"
+                         "# max_per_frame 单帧最大转角，游戏自身约 20\n"
+                         "max_per_frame=20\n"
+                         "# vehicle       off=在载具里不转视角, half=减半, full=照常\n"
+                         "vehicle=off\n";
+        [def writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    NSString *txt = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+    NSMutableDictionary *kv = [NSMutableDictionary dictionary];
+    for (NSString *raw in [txt componentsSeparatedByString:@"\n"]) {
+        NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (line.length == 0 || [line hasPrefix:@"#"]) continue;
+        NSRange eq = [line rangeOfString:@"="];
+        if (eq.location == NSNotFound) continue;
+        kv[[line substringToIndex:eq.location]] = [line substringFromIndex:eq.location + 1];
+    }
+    if (kv[@"enabled"])    g_on = ([kv[@"enabled"] intValue] != 0);
+    if (kv[@"invert_x"])   g_invertX = ([kv[@"invert_x"] intValue] != 0);
+    if (kv[@"invert_y"])   g_invertY = ([kv[@"invert_y"] intValue] != 0);
+    double sens = cfg_d(kv, @"sensitivity", 0);
+    if (sens > 0.1 && sens < 5000) g_sens = sens;
+    double dz = cfg_d(kv, @"deadzone", -1);
+    if (dz >= 0 && dz < 1) g_deadzone = dz;
+    double sm = cfg_d(kv, @"smoothing", -1);
+    if (sm > 0 && sm <= 1) g_smoothing = sm;
+    double mx = cfg_d(kv, @"max_per_frame", -1);
+    if (mx > 0 && mx <= 200) g_maxPerFrame = mx;
+    NSString *vm = kv[@"vehicle"];
+    if (vm) {
+        if ([vm isEqualToString:@"full"]) g_vehicleMode = 2;
+        else if ([vm isEqualToString:@"half"]) g_vehicleMode = 1;
+        else g_vehicleMode = 0;
+    }
+    gl_log(@"[gyrolook] cfg: on=%d sens=%.1f invX=%d invY=%d dz=%.3f sm=%.2f max=%.1f veh=%d",
+           (int)g_on, g_sens, (int)g_invertX, (int)g_invertY, g_deadzone, g_smoothing, g_maxPerFrame, g_vehicleMode);
+}
+
+#pragma mark - 载具状态探测（用触摸层自己的转向按钮可见性判断）
+
+static UIView *find_view(UIView *root, Class cls) {
+    if (!root || !cls) return nil;
+    if ([root isKindOfClass:cls]) return root;
+    for (UIView *sub in root.subviews) {
+        UIView *hit = find_view(sub, cls);
+        if (hit) return hit;
+    }
+    return nil;
+}
+
+static void start_vehicle_watch(void) {
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                     dispatch_get_main_queue());
+    if (!timer) return;
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+                              500ull * NSEC_PER_MSEC, 100ull * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        Class cls = objc_getClass("TCOverlay");
+        if (!cls) return;
+        __block UIView *ov = nil;
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            ov = find_view(w, cls);
+            if (ov) break;
+        }
+        if (!ov) return;
+        int inVeh = 0;
+        @try {
+            id btn = [ov valueForKey:@"steerButton"];
+            if ([btn isKindOfClass:[UIView class]]) {
+                UIView *b = (UIView *)btn;
+                inVeh = (!b.hidden && b.alpha > 0.05f) ? 1 : 0;
+            }
+            if (!inVeh) {
+                id g = [ov valueForKey:@"gyroOn"];   // 陀螺仪转向是否开着
+                (void)g;
+            }
+        } @catch (NSException *e) { inVeh = 0; }
+        if (inVeh != g_inVehicle) {
+            g_inVehicle = inVeh;
+            gl_log(@"[gyrolook] state: %s", inVeh ? "vehicle" : "on foot");
+        }
+    });
+    dispatch_resume(timer);
+}
+
 #pragma mark - 启动
 
 __attribute__((constructor))
@@ -257,8 +384,10 @@ static void gyrolook_init(void) {
     double s  = [d doubleForKey:@"gyroLookSensitivity"];
     if (s > 0.1 && s < 1000.0) g_sens = s;
 
+    load_config();
     install_hook();
     start_motion();
+    start_vehicle_watch();
     gl_log(@"[gyrolook] up: build=%s probe=%d on=%d sens=%.2f invertY=%d os=%@",
           (GYRO_PROBE ? "probe" : "live"), (int)g_probe, (int)g_on, g_sens, (int)g_invertY,
           [[UIDevice currentDevice] systemVersion]);
