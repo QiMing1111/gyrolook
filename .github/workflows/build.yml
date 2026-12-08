@@ -1,0 +1,34 @@
+# 没有 Mac 时用这个：把仓库推到 GitHub，Actions 会自动编出 dylib 并作为 artifact 提供下载。
+# 触发方式：网页上点 Run workflow，mode 选 probe（第一次）或 live。
+name: build-dylib
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "probe = 只测不改；live = 正式启用"
+        required: true
+        default: "probe"
+        type: choice
+        options: [probe, live]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          chmod +x build.sh
+          ./build.sh "${{ inputs.mode }}"
+
+      - name: Show info
+        run: |
+          lipo -info libgyrolook.dylib
+          otool -l libgyrolook.dylib | grep -A4 LC_ID_DYLIB | head -6
+          nm -u libgyrolook.dylib | head -40
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libgyrolook-${{ inputs.mode }}
+          path: libgyrolook.dylib
