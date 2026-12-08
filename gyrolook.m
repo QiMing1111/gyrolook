@@ -77,8 +77,8 @@ static double g_lastT = 0.0;
 
 static volatile int g_inVehicle = 0;   // 0=步行, 1=在载具里
 static int    g_vehicleMode = 0;       // 0=载具内不叠加 1=减半 2=照常
-static double g_deadzone = 0.02;       // 每帧低于这个弧度就丢弃（防手抖）
-static double g_smoothing = 0.35;      // 0=不平滑 1=完全跟手
+static double g_deadzone = 0.03;       // 角速度死区(rad/s)：约 1.7°/s，滤抖不动手
+static double g_smoothing = 0.5;      // 0=不平滑 1=完全跟手
 static double g_maxPerFrame = 20.0;    // 单帧限幅，和游戏自身量级一致
 static BOOL   g_invertX = NO;
 static double g_sAccX = 0, g_sAccY = 0; // 帧级平滑状态
@@ -135,7 +135,7 @@ static void start_motion(void) {
             double rn = sqrt(rx*rx + ry*ry);
             if (rn > 0.15) {
                 rx /= rn; ry /= rn;
-                yawRate   = wx*ux + wy*uy + wz*uz;
+                yawRate   = -(wx*ux + wy*uy + wz*uz);   // 符号按实测翻正
                 pitchRate = wx*rx + wy*ry;
             } else {                                // 平放桌上：退化，退回设备轴
                 yawRate   = wz;
@@ -149,6 +149,10 @@ static void start_motion(void) {
         // 速率级低通：先滤角速度，再积分，避免把陀螺仪高频噪声直接送进相机
         g_fYaw   += g_fRate * (yawRate   - g_fYaw);
         g_fPitch += g_fRate * (pitchRate - g_fPitch);
+
+        // 死区作用在"角速度"上：慢慢转也要能动，只是滤掉静止时的漂移
+        if (fabs(g_fYaw)   < g_deadzone) g_fYaw   = 0.0;
+        if (fabs(g_fPitch) < g_deadzone) g_fPitch = 0.0;
 
         if (g_debug) {
             static double tLog = 0; static double accW[3] = {0,0,0};
@@ -206,8 +210,6 @@ static int hook_LookTake(float *x, float *y) {
     cp = g_pitch; g_pitch = 0.0;
     os_unfair_lock_unlock(&g_lock);
 
-    if (fabs(cy) < g_deadzone) cy = 0.0;     // 死区：手抖不触发
-    if (fabs(cp) < g_deadzone) cp = 0.0;
     if (cy == 0.0 && cp == 0.0) { g_sAccX = 0.0; g_sAccY = 0.0; return ret; }
 
     g_sAccX += g_smoothing * (cy - g_sAccX);   // 一阶低通
@@ -314,10 +316,10 @@ static void load_config(void) {
                          "# invert_x / invert_y  方向反了就改成 1\n"
                          "invert_x=0\n"
                          "invert_y=0\n"
-                         "# deadzone      手抖阈值，卡顿/漂就加大（0.01~0.05）\n"
-                         "deadzone=0.02\n"
+                         "# deadzone      角速度死区(rad/s)，静止漂移就加大(0.03~0.08)，慢速不响应就减小\n"
+                         "deadzone=0.03\n"
                          "# smoothing     0.2=很顺但有点拖, 0.6=跟手但可能抖\n"
-                         "smoothing=0.35\n"
+                         "smoothing=0.5\n"
                          "# debug         1=输出标定数据（正常玩请设 0）\n"
                          "debug=0\n"
                          "# filter        角速度低通：0.3=很顺但略拖, 0.7=跟手但可能抖\n"
