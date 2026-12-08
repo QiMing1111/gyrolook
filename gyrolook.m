@@ -107,7 +107,8 @@ static void start_motion(void) {
     g_motion.deviceMotionUpdateInterval = 1.0 / 120.0;    // 120 Hz 采样
 
     __block BOOL first = YES;
-    [g_motion startDeviceMotionUpdatesToQueue:g_queue
+    [g_motion startDeviceMotionUpdatesUsingReferenceFrame:CMAttitudeReferenceFrameXArbitraryCorrectedZVertical
+                                                  toQueue:g_queue
                                   withHandler:^(CMDeviceMotion *m, NSError *err) {
         if (err || !m) return;
         double now = CFAbsoluteTimeGetCurrent();
@@ -115,18 +116,20 @@ static void start_motion(void) {
         g_lastT = now;
         if (first || dt <= 0.0 || dt > 0.25) { dt = 1.0 / 120.0; first = NO; }
 
-        // 把角速度投影到"世界竖直"上得到偏航，绕屏幕水平轴得到俯仰。
-        // 用重力向量做投影，横屏/竖屏/左右手都不用额外判断，也不需要积分姿态。
-        double gx = m.gravity.x, gy = m.gravity.y, gz = m.gravity.z;
-        double n  = sqrt(gx * gx + gy * gy + gz * gz);
-        double yawRate;
-        if (n < 0.05) {
-            yawRate = m.rotationRate.y;                    // 重力不可信时退回设备轴
-        } else {
-            double ux = -gx / n, uy = -gy / n, uz = -gz / n;   // 世界"上"
-            yawRate = m.rotationRate.x * ux + m.rotationRate.y * uy + m.rotationRate.z * uz;
-        }
-        double pitchRate = m.rotationRate.x;                // 屏幕右向轴
+        // 用 attitude 的旋转矩阵把角速度从设备坐标系转到参考坐标系(z 轴朝上)，
+        // 再分别取：绕世界竖直轴 = 左右看；绕屏幕水平轴 = 上下看。
+        // 这样横屏/竖屏/左右手持都不用单独判断，也不会像重力投影那样串轴。
+        double wx = m.rotationRate.x, wy = m.rotationRate.y, wz = m.rotationRate.z;
+        double yawRate, pitchRate;
+        CMRotationMatrix R = m.attitude.rotationMatrix;
+        double rx = R.m11 * wx + R.m12 * wy + R.m13 * wz;
+        double ry = R.m21 * wx + R.m22 * wy + R.m23 * wz;
+        double rz = R.m31 * wx + R.m32 * wy + R.m33 * wz;
+        // 参考系 z 朝上：绕 z 的角速度就是"左右转设备"
+        yawRate = rz;
+        // 屏幕右方向(设备 x 轴)在参考系里 = R 的第一列；绕它的角速度就是"前后翻设备"
+        double srx = R.m11, sry = R.m21, srz = R.m31;
+        pitchRate = rx * srx + ry * sry + rz * srz;
 
         os_unfair_lock_lock(&g_lock);
         g_yaw   += yawRate   * dt;
