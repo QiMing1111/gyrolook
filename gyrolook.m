@@ -656,6 +656,7 @@ static void ui_sync_values(void) {
 
 static UIWindow *g_panelWin = nil;
 static UIView   *g_panelBox = nil;
+static UIButton *g_gear = nil;
 static UISwitch *g_swEnable = nil, *g_swInvX = nil, *g_swInvY = nil;
 static UISlider *g_slSens = nil;
 static UILabel  *g_lbSens = nil, *g_lbFps = nil;
@@ -684,15 +685,29 @@ static void panel_apply(void) {
 }
 
 static void panel_toggle(void) {
-    if (!g_panelWin) return;
-    BOOL show = g_panelWin.hidden;
-    g_panelWin.hidden = !show;
+    if (!g_panelBox) return;
+    BOOL show = g_panelBox.hidden;
+    g_panelBox.hidden = !show;
     if (show) {
         g_swEnable.on = g_on;
         g_swInvX.on   = g_invertX;
         g_swInvY.on   = g_invertY;
         g_slSens.value = (float)g_sens;
         g_lbSens.text = [NSString stringWithFormat:@"灵敏度   %.0f", g_sens];
+    }
+}
+
+static void panel_layout(void) {
+    if (!g_panelWin) return;
+    CGRect b = g_panelWin.bounds;
+    UIEdgeInsets safe = g_panelWin.safeAreaInsets;
+    if (g_gear) {
+        CGFloat gw = 40, gapX = 16, gapY = 64;      // 图标行下方
+        g_gear.frame = CGRectMake(b.size.width - safe.right - gw - gapX, safe.top + gapY, gw, gw);
+    }
+    if (g_panelBox) {
+        CGFloat w = 340, h = 300;
+        g_panelBox.frame = CGRectMake((b.size.width - w) / 2, (b.size.height - h) / 2, w, h);
     }
 }
 
@@ -710,13 +725,10 @@ static void panel_build(UIWindowScene *scene) {
     UIView *root = g_panelWin.rootViewController.view;
     root.backgroundColor = [UIColor clearColor];
 
-    // 右上角小齿轮：避开安全区和右上角的图标，留出边距
-    UIEdgeInsets safe = g_panelWin.safeAreaInsets;
-    CGFloat gw = 40, gap = 14;
-    CGFloat gx = scr.size.width - safe.right - gw - gap;
-    CGFloat gy = safe.top + 10;
+    // 右上角小齿轮（位置由 panel_layout 统一定）
+    CGFloat gw = 40;
     UIButton *gear = [UIButton buttonWithType:UIButtonTypeSystem];
-    gear.frame = CGRectMake(gx, gy, gw, gw);
+    g_gear = gear;
     [gear setTitle:@"⚙" forState:UIControlStateNormal];
     gear.titleLabel.font = [UIFont systemFontOfSize:28];
     gear.tintColor = [UIColor colorWithWhite:1.0 alpha:0.55];
@@ -781,15 +793,36 @@ static void panel_build(UIWindowScene *scene) {
     g_lbFps.text = @"—";
     [g_panelBox addSubview:g_lbFps];
 
+    // 关闭按钮
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.frame = CGRectMake(w - 38, 10, 28, 28);
+    [close setTitle:@"✕" forState:UIControlStateNormal];
+    close.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    close.tintColor = [UIColor colorWithWhite:0.65 alpha:1.0];
+    [close addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
+        g_panelBox.hidden = YES;
+        gl_log(@"[panel] closed");
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [g_panelBox addSubview:close];
+
+    g_panelBox.hidden = YES;        // 默认只显示齿轮，面板收起来
+    panel_layout();
     g_panelWin.hidden = NO;
+    gl_log(@"[panel] built  gear=(%.0f,%.0f) screen=%.0fx%.0f",
+           g_gear.frame.origin.x, g_gear.frame.origin.y, scr.size.width, scr.size.height);
 }
 
 static void panel_tick(void) {
     if (!g_panelWin) return;
+    panel_layout();
     double now = CFAbsoluteTimeGetCurrent();
     BOOL inGame = (g_lastFrameCall > 0) && (now - g_lastFrameCall < 3.0);
-    if (inGame && !g_panelWin.hidden) g_panelWin.hidden = YES;
-    if (!inGame && g_panelWin.hidden && g_lbFps) { /* 保持隐藏，由齿轮决定 */ }
+    if (inGame && !g_panelWin.hidden) {          // 进游戏：整个浮层收起
+        g_panelWin.hidden = YES;
+        g_panelBox.hidden = YES;
+    } else if (!inGame && g_panelWin.hidden) {   // 回启动器：齿轮重新出现
+        g_panelWin.hidden = NO;
+    }
     if (g_lbFps) {
         g_lbFps.text = [NSString stringWithFormat:@"当前  %.0f fps   内存  %.0f MB",
                         g_fpsWins ? g_fpsSum / g_fpsWins : 0.0, gl_footprint_mb()];
@@ -820,15 +853,24 @@ static void gyrolook_init(void) {
     start_motion();
     start_vehicle_watch();
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
-            if ([sc isKindOfClass:[UIWindowScene class]] && sc.activationState == UISceneActivationStateForegroundActive) {
-                panel_build((UIWindowScene *)sc);
-                break;
+    dispatch_source_t bt = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                  dispatch_get_main_queue());
+    if (bt) {
+        __block int tries = 0;
+        dispatch_source_set_timer(bt, dispatch_time(DISPATCH_TIME_NOW, 0),
+                                  300ull * NSEC_PER_MSEC, 100ull * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(bt, ^{
+            if (g_panelBuilt) { dispatch_source_cancel(bt); return; }
+            if (++tries > 100) { dispatch_source_cancel(bt); return; }
+            for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+                if ([sc isKindOfClass:[UIWindowScene class]]) {
+                    panel_build((UIWindowScene *)sc);
+                    if (g_panelBuilt) break;
+                }
             }
-        }
-    });
+        });
+        dispatch_resume(bt);
+    }
     if (g_uiProbe) install_ui_probe();
     dispatch_source_t t2 = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                   dispatch_get_main_queue());
