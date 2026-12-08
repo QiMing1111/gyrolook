@@ -131,7 +131,15 @@ static void start_motion(void) {
 #pragma mark - 取走增量
 
 static int hook_LookTake(float *x, float *y) {
-    int ret = g_orig ? g_orig(x, y) : 0;      // 先让游戏拿到它自己那份
+    if (!g_orig || (void *)g_orig == (void *)hook_LookTake) return 0;   // 保险丝
+    int ret = g_orig(x, y);                   // 先让游戏拿到它自己那份
+
+    static int shown = 0;
+    if (shown < 3) {                          // 前 3 次调用立刻记录，崩了也有数据
+        shown++;
+        gl_log(@"[gyrolook] early call #%d in=(%.4f, %.4f) ret=%d", shown,
+               x ? *x : 0.0f, y ? *y : 0.0f, ret);
+    }
 
     if (g_probe) {
         g_calls++;
@@ -172,7 +180,7 @@ static int hook_LookTake(float *x, float *y) {
 #pragma mark - 改 GOT 里的函数指针（不 patch 任何指令）
 
 static size_t rebind_in_image(const struct mach_header_64 *mh, intptr_t slide,
-                              void *target, void *repl, void **orig) {
+                              void *target, void *repl) {
     size_t hits = 0;
     if (!mh || mh->magic != MH_MAGIC_64) return 0;
 
@@ -195,7 +203,6 @@ static size_t rebind_in_image(const struct mach_header_64 *mh, intptr_t slide,
         for (uintptr_t p = (start + 7) & ~(uintptr_t)7; p + 8 <= end; p += 8) {
             void *cur = *(void **)p;
             if (cur != target) continue;
-            if (!*orig) *orig = target;
             vm_address_t page = p & ~(vm_address_t)0x3fff;
             kern_return_t kr = vm_protect(mach_task_self(), page, 0x4000, false,
                                           VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
@@ -215,20 +222,20 @@ static void install_hook(void) {
     void *target = dlsym(RTLD_DEFAULT, "compat_TouchLookTake");
     if (!target) { gl_log(@"[gyrolook] compat_TouchLookTake not found"); return; }
 
-    size_t total = 0;
-    uint32_t n = _dyld_image_count();
-    for (uint32_t i = 0; i < n; i++) {
-        const char *nm = _dyld_get_image_name(i);
-        if (!nm) continue;
-        BOOL mine = (strstr(nm, "libgtacompat") || strstr(nm, "GTA5") ||
-                     strstr(nm, "gyrolook") || i == 0);
-        if (!mine) continue;
-        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
-        total += rebind_in_image(mh, _dyld_get_image_vmaddr_slide(i), target,
-                                 (void *)hook_LookTake, (void **)&g_orig);
+    if (target == (void *)hook_LookTake) {          // 绝不允许自己挂自己
+        gl_log(@"[gyrolook] fatal: target == hook, abort hooking");
+        return;
     }
-    gl_log(@"[gyrolook] rebound %zu slot(s); orig=%p hook=%p", total, (void *)g_orig, (void *)hook_LookTake);
-    if (!g_orig) g_orig = (LookTakeFn)target;   // 没找到槽位也保底，probe 仍可用
+    g_orig = (LookTakeFn)target;                    // 先把原函数钉死，再动槽位
+    gl_log(@"[gyrolook] target=%p hook=%p", target, (void *)hook_LookTake);
+
+    size_t total = 0;
+    // 只改主程序(镜像 0)的导入槽:
+    // libgtacompat 是函数的定义者，动它自己的 GOT 没有意义，还可能踩到内部引用。
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    total += rebind_in_image(mh, _dyld_get_image_vmaddr_slide(0),
+                             target, (void *)hook_LookTake);
+    gl_log(@"[gyrolook] rebound %zu slot(s) in main image", total);
 }
 
 #pragma mark - 启动
