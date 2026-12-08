@@ -544,12 +544,12 @@ static void ui_inject_rows(id vc) {
 
 static void ui_sync_values(void) {
     @try {
-        if (g_rowEnable) g_on = [[g_rowEnable value] boolValue];
+        if (g_rowEnable) g_on = [[g_rowEnable valueForKey:@"value"] boolValue];
         if (g_rowSens) {
-            double v = [[g_rowSens value] doubleValue];
+            double v = [[g_rowSens valueForKey:@"value"] doubleValue];
             if (v > 1.0 && v < 5000.0) g_sens = v;
         }
-        if (g_rowMirror) g_invertX = [[g_rowMirror value] boolValue];
+        if (g_rowMirror) g_invertX = [[g_rowMirror valueForKey:@"value"] boolValue];
     } @catch (NSException *e) {}
 }
 
