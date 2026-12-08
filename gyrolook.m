@@ -15,6 +15,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
 #import <CoreMotion/CoreMotion.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -43,8 +44,9 @@ static void gl_log(NSString *fmt, ...) {
     static NSString *path = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        path = [docs stringByAppendingPathComponent:@"gyrolook.log"];
+        const char *home = getenv("HOME");
+        path = home ? [NSString stringWithFormat:@"%s/Documents/gyrolook.log", home]
+                    : @"/tmp/gyrolook.log";
     });
     FILE *f = fopen(path.UTF8String, "a");
     if (f) {
@@ -188,8 +190,12 @@ static size_t rebind_in_image(const struct mach_header_64 *mh, intptr_t slide,
             if (cur != target) continue;
             if (!*orig) *orig = target;
             vm_address_t page = p & ~(vm_address_t)0x3fff;
-            vm_protect(mach_task_self(), page, 0x4000, false,
-                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+            kern_return_t kr = vm_protect(mach_task_self(), page, 0x4000, false,
+                                          VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+            if (kr != KERN_SUCCESS) {
+                gl_log(@"[gyrolook] vm_protect failed at 0x%lx kr=%d, skip", (unsigned long)p, (int)kr);
+                continue;
+            }
             *(void **)p = repl;
             hits++;
         }
@@ -205,6 +211,11 @@ static void install_hook(void) {
     size_t total = 0;
     uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (!nm) continue;
+        BOOL mine = (strstr(nm, "libgtacompat") || strstr(nm, "GTA5") ||
+                     strstr(nm, "gyrolook") || i == 0);
+        if (!mine) continue;
         const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
         total += rebind_in_image(mh, _dyld_get_image_vmaddr_slide(i), target,
                                  (void *)hook_LookTake, (void **)&g_orig);
@@ -217,6 +228,14 @@ static void install_hook(void) {
 
 __attribute__((constructor))
 static void gyrolook_init(void) {
+    gl_log(@"[gyrolook] dylib loaded (constructor)");   // 第一件事：证明装上了
+
+    // 危险动作(改函数指针/开传感器)推迟到 App 启动完成之后，
+    // 避免在 dyld 初始化阶段操作 __DATA_CONST 或 CoreMotion 造成加载期崩溃。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        gl_log(@"[gyrolook] deferred setup begin");
+
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     g_probe   = (GYRO_PROBE != 0) || [d boolForKey:@"gyroLookProbe"];       // 第一次装: 置 1 → 只测不改
     g_on      = [d objectForKey:@"gyroLookEnabled"] ? [d boolForKey:@"gyroLookEnabled"] : YES;
@@ -229,4 +248,6 @@ static void gyrolook_init(void) {
     gl_log(@"[gyrolook] up: build=%s probe=%d on=%d sens=%.2f invertY=%d os=%@",
           (GYRO_PROBE ? "probe" : "live"), (int)g_probe, (int)g_on, g_sens, (int)g_invertY,
           [[UIDevice currentDevice] systemVersion]);
+        gl_log(@"[gyrolook] deferred setup done");
+    });
 }
