@@ -119,20 +119,32 @@ static void start_motion(void) {
         g_lastT = now;
         if (first || dt <= 0.0 || dt > 0.25) { dt = 1.0 / 120.0; first = NO; }
 
-        // 用 attitude 的旋转矩阵把角速度从设备坐标系转到参考坐标系(z 轴朝上)，
-        // 再分别取：绕世界竖直轴 = 左右看；绕屏幕水平轴 = 上下看。
-        // 这样横屏/竖屏/左右手持都不用单独判断，也不会像重力投影那样串轴。
+        // 用重力定"世界上方向"，再用它叉乘屏幕法线得到"屏幕右方向"，
+        // 两个轴天然正交，不会出现串轴（斜着跑）。
+        //   up    = -gravity 归一化
+        //   right = up × (0,0,1) 归一化   （屏幕法线就是设备 z 轴）
+        //   yaw   = 角速度 · up          （绕竖直轴 → 左右看）
+        //   pitch = 角速度 · right       （绕屏幕水平轴 → 上下看）
+        double ux = -m.gravity.x, uy = -m.gravity.y, uz = -m.gravity.z;
+        double un = sqrt(ux*ux + uy*uy + uz*uz);
         double wx = m.rotationRate.x, wy = m.rotationRate.y, wz = m.rotationRate.z;
         double yawRate, pitchRate;
-        CMRotationMatrix R = m.attitude.rotationMatrix;
-        double rx = R.m11 * wx + R.m12 * wy + R.m13 * wz;
-        double ry = R.m21 * wx + R.m22 * wy + R.m23 * wz;
-        double rz = R.m31 * wx + R.m32 * wy + R.m33 * wz;
-        // 参考系 z 朝上：绕 z 的角速度就是"左右转设备"
-        yawRate = rz;
-        // 屏幕右方向(设备 x 轴)在参考系里 = R 的第一列；绕它的角速度就是"前后翻设备"
-        double srx = R.m11, sry = R.m21, srz = R.m31;
-        pitchRate = rx * srx + ry * sry + rz * srz;
+        if (un > 0.15) {
+            ux /= un; uy /= un; uz /= un;
+            double rx = uy, ry = -ux;              // up × (0,0,1)
+            double rn = sqrt(rx*rx + ry*ry);
+            if (rn > 0.15) {
+                rx /= rn; ry /= rn;
+                yawRate   = wx*ux + wy*uy + wz*uz;
+                pitchRate = wx*rx + wy*ry;
+            } else {                                // 平放桌上：退化，退回设备轴
+                yawRate   = wz;
+                pitchRate = wy;
+            }
+        } else {
+            yawRate   = wz;
+            pitchRate = wy;
+        }
 
         // 速率级低通：先滤角速度，再积分，避免把陀螺仪高频噪声直接送进相机
         g_fYaw   += g_fRate * (yawRate   - g_fYaw);
