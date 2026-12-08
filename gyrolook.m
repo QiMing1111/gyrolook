@@ -659,6 +659,16 @@ static UIView   *g_panelBox = nil;
 static UIButton *g_gear = nil;
 static volatile int g_dragging = 0;
 
+@interface GLPassthroughWindow : UIWindow
+@end
+@implementation GLPassthroughWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (hit == self || hit == self.rootViewController.view) return nil;   // 空白处穿透
+    return hit;
+}
+@end
+
 @interface GLGearGesture : NSObject
 @end
 @implementation GLGearGesture
@@ -746,7 +756,7 @@ static void panel_build(UIWindowScene *scene) {
     g_panelBuilt = YES;
 
     CGRect scr = scene.coordinateSpace.bounds;
-    g_panelWin = [[UIWindow alloc] initWithWindowScene:scene];
+    g_panelWin = [[GLPassthroughWindow alloc] initWithWindowScene:scene];
     g_panelWin.frame = scr;
     g_panelWin.windowLevel = UIWindowLevelAlert + 1;
     g_panelWin.backgroundColor = [UIColor clearColor];
@@ -870,24 +880,7 @@ __attribute__((constructor))
 static void gyrolook_init(void) {
     gl_log(@"[gyrolook] dylib loaded (constructor)");   // 第一件事：证明装上了
 
-    // 危险动作(改函数指针/开传感器)推迟到 App 启动完成之后，
-    // 避免在 dyld 初始化阶段操作 __DATA_CONST 或 CoreMotion 造成加载期崩溃。
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        gl_log(@"[gyrolook] deferred setup begin");
-
-    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-    g_probe   = (GYRO_PROBE != 0) || [d boolForKey:@"gyroLookProbe"];       // 第一次装: 置 1 → 只测不改
-    g_on      = [d objectForKey:@"gyroLookEnabled"] ? [d boolForKey:@"gyroLookEnabled"] : YES;
-    g_invertY = [d boolForKey:@"gyroLookInvertY"];
-    double s  = [d doubleForKey:@"gyroLookSensitivity"];
-    if (s > 0.1 && s < 1000.0) g_sens = s;
-
-    load_config();
-    install_hook();
-    start_motion();
-    start_vehicle_watch();
-
+    // 浮层尽早开始轮询构建：0.3 秒一次，最多 30 秒
     dispatch_source_t bt = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                   dispatch_get_main_queue());
     if (bt) {
@@ -898,26 +891,46 @@ static void gyrolook_init(void) {
             if (g_panelBuilt) { dispatch_source_cancel(bt); return; }
             if (++tries > 100) { dispatch_source_cancel(bt); return; }
             for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
-                if ([sc isKindOfClass:[UIWindowScene class]]) {
-                    panel_build((UIWindowScene *)sc);
-                    if (g_panelBuilt) break;
-                }
+                if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+                if (sc.activationState != UISceneActivationStateForegroundActive &&
+                    sc.activationState != UISceneActivationStateForegroundInactive) continue;
+                panel_build((UIWindowScene *)sc);
+                if (g_panelBuilt) break;
             }
         });
         dispatch_resume(bt);
     }
-    if (g_uiProbe) install_ui_probe();
-    dispatch_source_t t2 = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                                  dispatch_get_main_queue());
-    if (t2) {
-        dispatch_source_set_timer(t2, dispatch_time(DISPATCH_TIME_NOW, 0),
-                                  1000ull * NSEC_PER_MSEC, 200ull * NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(t2, ^{ ui_sync_values(); ui_tick(); panel_tick(); });
-        dispatch_resume(t2);
-    }
-    gl_log(@"[gyrolook] up: build=%s probe=%d on=%d sens=%.2f invertY=%d os=%@",
-          (GYRO_PROBE ? "probe" : "live"), (int)g_probe, (int)g_on, g_sens, (int)g_invertY,
-          [[UIDevice currentDevice] systemVersion]);
+
+    // 其余初始化推迟到 App 起来之后
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        gl_log(@"[gyrolook] deferred setup begin");
+
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        g_probe   = (GYRO_PROBE != 0) || [d boolForKey:@"gyroLookProbe"];
+        g_on      = [d objectForKey:@"gyroLookEnabled"] ? [d boolForKey:@"gyroLookEnabled"] : YES;
+        g_invertY = [d boolForKey:@"gyroLookInvertY"];
+        double s  = [d doubleForKey:@"gyroLookSensitivity"];
+        if (s > 0.1 && s < 1000.0) g_sens = s;
+
+        load_config();
+        install_hook();
+        start_motion();
+        start_vehicle_watch();
+        if (g_uiProbe) install_ui_probe();
+
+        dispatch_source_t t2 = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                      dispatch_get_main_queue());
+        if (t2) {
+            dispatch_source_set_timer(t2, dispatch_time(DISPATCH_TIME_NOW, 0),
+                                      1000ull * NSEC_PER_MSEC, 200ull * NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(t2, ^{ ui_sync_values(); ui_tick(); panel_tick(); });
+            dispatch_resume(t2);
+        }
+
+        gl_log(@"[gyrolook] up: build=%s probe=%d on=%d sens=%.2f invertY=%d os=%@",
+               (GYRO_PROBE ? "probe" : "live"), (int)g_probe, (int)g_on, g_sens, (int)g_invertY,
+               [[UIDevice currentDevice] systemVersion]);
         gl_log(@"[gyrolook] deferred setup done");
     });
 }
