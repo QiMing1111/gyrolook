@@ -177,9 +177,49 @@ static void start_motion(void) {
     gl_log(@"[gyrolook] motion started, probe=%d", (int)g_probe);
 }
 
+
+#pragma mark - 帧率统计（TouchLookTake 每帧被调一次，所以调用次数就是帧数）
+
+static double g_fpsStart = 0, g_fpsWinStart = 0, g_lastSummary = 0;
+static int    g_fpsWinFrames = 0, g_fpsWins = 0, g_fpsDrops = 0;
+static double g_fpsSum = 0, g_fpsMin = 1e9, g_fpsMax = 0;
+static double g_fpsDropLine = 45.0;      // 低于这个算一次掉帧
+static volatile int g_fpsLog = 1;
+
+static double gl_footprint_mb(void) {
+    task_vm_info_data_t info; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &cnt) == KERN_SUCCESS)
+        return (double)info.phys_footprint / 1048576.0;
+    return 0.0;
+}
+
+static void fps_tick(void) {
+    if (!g_fpsLog) return;
+    double now = CFAbsoluteTimeGetCurrent();
+    if (g_fpsStart == 0) { g_fpsStart = now; g_fpsWinStart = now; g_lastSummary = now; }
+    g_fpsWinFrames++;
+    double dt = now - g_fpsWinStart;
+    if (dt < 1.0) return;
+
+    double fps = g_fpsWinFrames / dt;
+    if (fps > g_fpsMax) g_fpsMax = fps;
+    if (fps < g_fpsMin) g_fpsMin = fps;
+    g_fpsSum += fps; g_fpsWins++;
+    if (fps < g_fpsDropLine) g_fpsDrops++;
+    g_fpsWinStart = now; g_fpsWinFrames = 0;
+
+    if (now - g_lastSummary >= 30.0) {
+        g_lastSummary = now;
+        gl_log(@"[fps] avg=%.1f min=%.1f max=%.1f drops=%d in %.0fs mem=%.0fMB",
+               g_fpsWins ? g_fpsSum / g_fpsWins : 0.0, g_fpsMin, g_fpsMax,
+               g_fpsDrops, now - g_fpsStart, gl_footprint_mb());
+    }
+}
+
 #pragma mark - 取走增量
 
 static int hook_LookTake(float *x, float *y) {
+    fps_tick();
     if (!g_orig || (void *)g_orig == (void *)hook_LookTake) return 0;   // 保险丝
     int ret = g_orig(x, y);                   // 先让游戏拿到它自己那份
 
@@ -321,6 +361,10 @@ static void load_config(void) {
                          "deadzone=0.03\n"
                          "# smoothing     0.2=很顺但有点拖, 0.6=跟手但可能抖\n"
                          "smoothing=0.5\n"
+                         "# fps_log       1=每 30 秒记录一次帧率统计\n"
+                         "fps_log=1\n"
+                         "# fps_drop      低于这个帧率算一次掉帧\n"
+                         "fps_drop=45\n"
                          "# debug         1=输出标定数据（正常玩请设 0）\n"
                          "debug=0\n"
                          "# filter        角速度低通：0.3=很顺但略拖, 0.7=跟手但可能抖\n"
@@ -350,6 +394,9 @@ static void load_config(void) {
     double sm = cfg_d(kv, @"smoothing", -1);
     if (sm > 0 && sm <= 1) g_smoothing = sm;
     if (kv[@"debug"]) g_debug = ([kv[@"debug"] intValue] != 0);
+    if (kv[@"fps_log"]) g_fpsLog = ([kv[@"fps_log"] intValue] != 0);
+    double dl = cfg_d(kv, @"fps_drop", -1);
+    if (dl > 1 && dl < 200) g_fpsDropLine = dl;
     double flt = cfg_d(kv, @"filter", -1);
     if (flt > 0.05 && flt <= 1.0) g_fRate = flt;
     double mx = cfg_d(kv, @"max_per_frame", -1);
