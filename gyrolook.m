@@ -439,15 +439,20 @@ static void ui_dump_settings(id vc) {
     }
 }
 
+static void ui_dump_settings(id vc);
+static void ui_inject_rows(id vc);
+
 static IMP g_origBuild = NULL, g_origReload = NULL;
 
 static void gyro_buildSettings(id self, SEL _cmd) {
     if (g_origBuild) ((void (*)(id, SEL))g_origBuild)(self, _cmd);
     if (g_uiProbe) ui_dump_settings(self);
+    ui_inject_rows(self);
 }
 static void gyro_reloadTouchSettings(id self, SEL _cmd) {
     if (g_origReload) ((void (*)(id, SEL))g_origReload)(self, _cmd);
     if (g_uiProbe) ui_dump_settings(self);
+    ui_inject_rows(self);
 }
 
 static void install_ui_probe(void) {
@@ -459,6 +464,93 @@ static void install_ui_probe(void) {
     if (mr) { g_origReload = method_setImplementation(mr, (IMP)gyro_reloadTouchSettings); }
     gl_log(@"[ui] hooked build=%d reload=%d", mb != NULL, mr != NULL);
     gl_log(@"[ui] probe installed on %@", NSStringFromClass(c));
+}
+
+
+#pragma mark - 往启动器设置页插入原生行（MPLSetting）
+
+static id g_rowEnable = nil, g_rowSens = nil, g_rowMirror = nil;
+
+static id mpl_find(NSArray *arr, NSString *key) {
+    for (id s in arr) {
+        @try { if ([[s valueForKey:@"key"] isEqual:key]) return s; } @catch (NSException *e) {}
+    }
+    return nil;
+}
+
+static id mpl_make(NSArray *arr, NSString *key, NSString *title, NSString *detail,
+                   NSArray *values, BOOL toggle) {
+    Class cls = NSClassFromString(@"MPLSetting");
+    if (!cls) return nil;
+    id tmpl = mpl_find(arr, @"gyroSteering") ?: (arr.count ? arr[0] : nil);
+    id s = [[cls alloc] init];
+    if (!s) return nil;
+    @try {
+        [s setValue:key    forKey:@"key"];
+        [s setValue:title  forKey:@"title"];
+        [s setValue:detail forKey:@"detail"];
+        [s setValue:@(toggle) forKey:@"toggle"];
+        [s setValue:@(NO)     forKey:@"slider"];
+        if (values) [s setValue:values forKey:@"values"];
+        if (tmpl) {
+            id store = [tmpl valueForKey:@"store"];
+            if (store) [s setValue:store forKey:@"store"];
+            id av = [tmpl valueForKey:@"available"];
+            if (av) [s setValue:av forKey:@"available"];
+        }
+    } @catch (NSException *e) {
+        gl_log(@"[ui] make %@ failed: %@", key, e.reason);
+        return nil;
+    }
+    return s;
+}
+
+static void ui_inject_rows(id vc) {
+    if (g_rowEnable && g_rowSens) return;              // 只插一次
+    @try {
+        id arrObj = [vc valueForKey:@"settings"];
+        if (![arrObj isKindOfClass:[NSArray class]]) return;
+        NSMutableArray *arr = [NSMutableArray arrayWithArray:arrObj];
+
+        id enable = mpl_make(arr, @"gyroLookEnabled", @"陀螺仪视角",
+                             @"转动设备来转视角。关闭后只有触摸拖拽。", nil, YES);
+        id sens   = mpl_make(arr, @"gyroLookSensitivity", @"陀螺仪视角灵敏度",
+                             @"越大转得越快。不同握持姿势可以各调一次。",
+                             @[@"40", @"60", @"80", @"100", @"120", @"150", @"200"], NO);
+        id mirror = mpl_make(arr, @"gyroLookInvertX", @"陀螺仪左右反转",
+                             @"往左看却往右转时打开。", nil, YES);
+        if (!enable || !sens) { gl_log(@"[ui] inject failed: make returned nil"); return; }
+
+        NSInteger at = [arr count];
+        id g = mpl_find(arr, @"gyroSteering");
+        if (g) at = [arr indexOfObject:g] + 1;
+
+        [arr insertObject:enable atIndex:at];
+        [arr insertObject:sens   atIndex:at + 1];
+        if (mirror) [arr insertObject:mirror atIndex:at + 2];
+
+        [vc setValue:arr forKey:@"settings"];
+        g_rowEnable = enable; g_rowSens = sens; g_rowMirror = mirror;
+        gl_log(@"[ui] injected 3 rows at %ld, total=%lu", (long)at, (unsigned long)[arr count]);
+
+        if ([vc respondsToSelector:@selector(layoutSettings)]) {
+            void (*fn)(id, SEL) = (void (*)(id, SEL))[vc methodForSelector:@selector(layoutSettings)];
+            if (fn) fn(vc, @selector(layoutSettings));
+        }
+    } @catch (NSException *e) {
+        gl_log(@"[ui] inject exception: %@", e.reason);
+    }
+}
+
+static void ui_sync_values(void) {
+    @try {
+        if (g_rowEnable) g_on = [[g_rowEnable value] boolValue];
+        if (g_rowSens) {
+            double v = [[g_rowSens value] doubleValue];
+            if (v > 1.0 && v < 5000.0) g_sens = v;
+        }
+        if (g_rowMirror) g_invertX = [[g_rowMirror value] boolValue];
+    } @catch (NSException *e) {}
 }
 
 #pragma mark - 启动
@@ -485,6 +577,14 @@ static void gyrolook_init(void) {
     start_motion();
     start_vehicle_watch();
     if (g_uiProbe) install_ui_probe();
+    dispatch_source_t t2 = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                  dispatch_get_main_queue());
+    if (t2) {
+        dispatch_source_set_timer(t2, dispatch_time(DISPATCH_TIME_NOW, 0),
+                                  1000ull * NSEC_PER_MSEC, 200ull * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(t2, ^{ ui_sync_values(); });
+        dispatch_resume(t2);
+    }
     gl_log(@"[gyrolook] up: build=%s probe=%d on=%d sens=%.2f invertY=%d os=%@",
           (GYRO_PROBE ? "probe" : "live"), (int)g_probe, (int)g_on, g_sens, (int)g_invertY,
           [[UIDevice currentDevice] systemVersion]);
