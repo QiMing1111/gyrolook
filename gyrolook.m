@@ -84,6 +84,7 @@ static BOOL   g_invertX = NO;
 static double g_sAccX = 0, g_sAccY = 0; // 帧级平滑状态
 static double g_fRate  = 0.55;         // 速率低通系数：越小越顺、越大越跟手
 static double g_fYaw = 0, g_fPitch = 0;
+static volatile int g_debug = 0;       // 1=把原始角速度/重力写进日志（标定用）
 
 static BOOL   g_on      = YES;
 static BOOL   g_probe   = NO;
@@ -136,6 +137,20 @@ static void start_motion(void) {
         // 速率级低通：先滤角速度，再积分，避免把陀螺仪高频噪声直接送进相机
         g_fYaw   += g_fRate * (yawRate   - g_fYaw);
         g_fPitch += g_fRate * (pitchRate - g_fPitch);
+
+        if (g_debug) {
+            static double tLog = 0; static double accW[3] = {0,0,0};
+            accW[0] += wx; accW[1] += wy; accW[2] += wz;
+            static int nS = 0; nS++;
+            double nowT = CFAbsoluteTimeGetCurrent();
+            if (tLog == 0) tLog = nowT;
+            if (nowT - tLog >= 0.5) {
+                gl_log(@"[dbg] w=(%.2f,%.2f,%.2f) g=(%.2f,%.2f,%.2f) yaw=%.2f pitch=%.2f n=%d",
+                       accW[0]/nS, accW[1]/nS, accW[2]/nS,
+                       m.gravity.x, m.gravity.y, m.gravity.z, g_fYaw, g_fPitch, nS);
+                accW[0]=accW[1]=accW[2]=0; nS=0; tLog=nowT;
+            }
+        }
 
         os_unfair_lock_lock(&g_lock);
         g_yaw   += g_fYaw   * dt;
@@ -291,6 +306,8 @@ static void load_config(void) {
                          "deadzone=0.02\n"
                          "# smoothing     0.2=很顺但有点拖, 0.6=跟手但可能抖\n"
                          "smoothing=0.35\n"
+                         "# debug         1=输出标定数据（正常玩请设 0）\n"
+                         "debug=0\n"
                          "# filter        角速度低通：0.3=很顺但略拖, 0.7=跟手但可能抖\n"
                          "filter=0.55\n"
                          "# max_per_frame 单帧最大转角，游戏自身约 20\n"
@@ -317,6 +334,7 @@ static void load_config(void) {
     if (dz >= 0 && dz < 1) g_deadzone = dz;
     double sm = cfg_d(kv, @"smoothing", -1);
     if (sm > 0 && sm <= 1) g_smoothing = sm;
+    if (kv[@"debug"]) g_debug = ([kv[@"debug"] intValue] != 0);
     double flt = cfg_d(kv, @"filter", -1);
     if (flt > 0.05 && flt <= 1.0) g_fRate = flt;
     double mx = cfg_d(kv, @"max_per_frame", -1);
