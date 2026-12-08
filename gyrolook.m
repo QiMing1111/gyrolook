@@ -882,7 +882,7 @@ static void panel_build(UIWindowScene *scene) {
 
     UILabel *by = gl_label(CGRectMake(20, y + 24, w - 40, 18), 11,
                            [UIColor colorWithWhite:0.45 alpha:1]);
-    by.text = @"by QiMing  ·  Gyro Look";
+    by.text = @"QiMing × DSH   ·   Gyro Look";
     [g_panelBox addSubview:by];
 
     // 关闭按钮
@@ -925,7 +925,7 @@ static void panel_tick(void) {
 
 __attribute__((constructor))
 static void gyrolook_init(void) {
-    gl_log(@"[gyrolook] dylib loaded (constructor) — Gyro Look by QiMing");   // 第一件事：证明装上了
+    gl_log(@"[gyrolook] dylib loaded (constructor) — Gyro Look by QiMing × DSH");   // 第一件事：证明装上了
 
     // 浮层尽早开始轮询构建：0.3 秒一次，最多 30 秒
     dispatch_source_t bt = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
