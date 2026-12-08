@@ -36,10 +36,13 @@
 #endif
 
 static void gl_log(NSString *fmt, ...) {
+    static __thread int depth = 0;
+    if (depth) return;                 // 防递归：任何日志都不允许重入
+    depth++;
+
     va_list ap; va_start(ap, fmt);
     NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
-    gl_log(@"[gyrolook] %@", msg);
 
     static NSString *path = nil;
     static dispatch_once_t once;
@@ -48,13 +51,17 @@ static void gl_log(NSString *fmt, ...) {
         path = home ? [NSString stringWithFormat:@"%s/Documents/gyrolook.log", home]
                     : @"/tmp/gyrolook.log";
     });
-    FILE *f = fopen(path.UTF8String, "a");
+
+    FILE *f = fopen(path.UTF8String, "a");     // 先落盘，再打系统日志
     if (f) {
         char ts[32]; time_t t = time(NULL);
         strftime(ts, sizeof ts, "%H:%M:%S", localtime(&t));
         fprintf(f, "%s %s\n", ts, msg.UTF8String);
+        fflush(f);
         fclose(f);
     }
+    NSLog(@"[gyrolook] %@", msg);              // 这里必须是 NSLog，不能是 gl_log
+    depth--;
 }
 
 typedef int (*LookTakeFn)(float *x, float *y);
