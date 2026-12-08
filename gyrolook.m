@@ -376,6 +376,8 @@ static UIView *find_view(UIView *root, Class cls) {
     return nil;
 }
 
+static NSArray<UIWindow *> *gl_windows(void);
+
 static void start_vehicle_watch(void) {
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                      dispatch_get_main_queue());
@@ -386,7 +388,7 @@ static void start_vehicle_watch(void) {
         Class cls = objc_getClass("TCOverlay");
         if (!cls) return;
         __block UIView *ov = nil;
-        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        for (UIWindow *w in gl_windows()) {
             ov = find_view(w, cls);
             if (ov) break;
         }
@@ -437,6 +439,24 @@ static void ui_dump_settings(id vc) {
     } @catch (NSException *e) {
         gl_log(@"[ui] dump failed: %@", e.reason);
     }
+}
+
+
+static NSArray<UIWindow *> *gl_windows(void) {
+    NSMutableArray<UIWindow *> *out = [NSMutableArray array];
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if ([sc isKindOfClass:[UIWindowScene class]]) {
+                for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+                    if (![out containsObject:w]) [out addObject:w];
+                }
+            }
+        }
+    }
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (![out containsObject:w]) [out addObject:w];
+    }
+    return out;
 }
 
 static void ui_dump_settings(id vc);
@@ -505,11 +525,18 @@ static void ui_tick(void) {
     Class c = NSClassFromString(@"MPLauncherViewController");
     if (!c) return;
     id vc = nil;
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+    NSArray<UIWindow *> *wins = gl_windows();
+    for (UIWindow *w in wins) {
         UIViewController *hit = gl_find_vc(w.rootViewController, c, 0);
         if (hit) { vc = hit; break; }
     }
     if (!vc) return;
+    static int wLogged = 0;
+    if (!wLogged) {
+        wLogged = 1;
+        gl_log(@"[ui] windows=%lu root=%@", (unsigned long)gl_windows().count,
+               NSStringFromClass([[gl_windows() firstObject] rootViewController].class));
+    }
     if (g_uiProbe && !g_dumped) { g_dumped = 1; ui_dump_settings(vc); }
     ui_inject_rows(vc);
 }
