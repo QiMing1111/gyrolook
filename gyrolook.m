@@ -657,6 +657,28 @@ static void ui_sync_values(void) {
 static UIWindow *g_panelWin = nil;
 static UIView   *g_panelBox = nil;
 static UIButton *g_gear = nil;
+static volatile int g_dragging = 0;
+
+@interface GLGearGesture : NSObject
+@end
+@implementation GLGearGesture
+- (void)pan:(UIPanGestureRecognizer *)g {
+    UIView *v = g.view; if (!v) return;
+    UIView *sup = v.superview;
+    CGPoint t = [g translationInView:sup];
+    v.center = CGPointMake(v.center.x + t.x, v.center.y + t.y);
+    [g setTranslation:CGPointZero inView:sup];
+    g_dragging = 1;
+    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        [ud setFloat:(float)v.frame.origin.x forKey:@"gyroGearX"];
+        [ud setFloat:(float)v.frame.origin.y forKey:@"gyroGearY"];
+        g_dragging = 0;
+        gl_log(@"[panel] gear moved to (%.0f,%.0f)", v.frame.origin.x, v.frame.origin.y);
+    }
+}
+@end
+static GLGearGesture *g_gearGesture = nil;
 static UISwitch *g_swEnable = nil, *g_swInvX = nil, *g_swInvY = nil;
 static UISlider *g_slSens = nil;
 static UILabel  *g_lbSens = nil, *g_lbFps = nil;
@@ -701,9 +723,17 @@ static void panel_layout(void) {
     if (!g_panelWin) return;
     CGRect b = g_panelWin.bounds;
     UIEdgeInsets safe = g_panelWin.safeAreaInsets;
-    if (g_gear) {
-        CGFloat gw = 40, gapX = 16, gapY = 64;      // 图标行下方
-        g_gear.frame = CGRectMake(b.size.width - safe.right - gw - gapX, safe.top + gapY, gw, gw);
+    if (g_gear && !g_dragging) {
+        CGFloat gw = 40;
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        CGFloat sx = [ud floatForKey:@"gyroGearX"], sy = [ud floatForKey:@"gyroGearY"];
+        if (sx > 0 && sy > 0 &&
+            sx < b.size.width - 20 && sy < b.size.height - 20) {
+            g_gear.frame = CGRectMake(sx, sy, gw, gw);      // 用户拖过的位置
+        } else {
+            // 默认：右上角图标行下方，再往左 138pt（约 4cm）
+            g_gear.frame = CGRectMake(b.size.width - safe.right - gw - 154, safe.top + 64, gw, gw);
+        }
     }
     if (g_panelBox) {
         CGFloat w = 340, h = 300;
@@ -736,6 +766,11 @@ static void panel_build(UIWindowScene *scene) {
     gear.layer.cornerRadius = gw / 2.0;
     [gear addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { panel_toggle(); }]
         forControlEvents:UIControlEventTouchUpInside];
+    if (!g_gearGesture) g_gearGesture = [GLGearGesture new];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+                                   initWithTarget:g_gearGesture action:@selector(pan:)];
+    pan.delaysTouchesBegan = NO;
+    [gear addGestureRecognizer:pan];
     [root addSubview:gear];
 
     // 面板
