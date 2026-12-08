@@ -701,14 +701,18 @@ static void panel_build(UIWindowScene *scene) {
     UIView *root = g_panelWin.rootViewController.view;
     root.backgroundColor = [UIColor clearColor];
 
-    // 侧边小齿轮按钮
+    // 右上角小齿轮：避开安全区和右上角的图标，留出边距
+    UIEdgeInsets safe = g_panelWin.safeAreaInsets;
+    CGFloat gw = 40, gap = 14;
+    CGFloat gx = scr.size.width - safe.right - gw - gap;
+    CGFloat gy = safe.top + 10;
     UIButton *gear = [UIButton buttonWithType:UIButtonTypeSystem];
-    gear.frame = CGRectMake(scr.size.width - 54, scr.size.height / 2 - 22, 44, 44);
+    gear.frame = CGRectMake(gx, gy, gw, gw);
     [gear setTitle:@"⚙" forState:UIControlStateNormal];
     gear.titleLabel.font = [UIFont systemFontOfSize:28];
     gear.tintColor = [UIColor colorWithWhite:1.0 alpha:0.55];
     gear.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.28];
-    gear.layer.cornerRadius = 22;
+    gear.layer.cornerRadius = gw / 2.0;
     [gear addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { panel_toggle(); }]
         forControlEvents:UIControlEventTouchUpInside];
     [root addSubview:gear];
