@@ -760,9 +760,10 @@ static void panel_toggle(void) {
 }
 
 static CGPoint gl_clamp_center(CGPoint c, CGSize b, CGFloat gw, UIEdgeInsets safe) {
-    CGFloat mSide = 8, mTop = 2, mBottom = 8, half = gw / 2.0;
+    CGFloat mSide = 8, mBottom = 8, half = gw / 2.0;
     CGFloat minX = mSide + half, maxX = b.width  - mSide - half;
-    CGFloat minY = mTop + half,  maxY = b.height - mBottom - half;
+    // 顶边贴住安全区顶部：再往上就进了系统状态栏，触摸会被系统截走
+    CGFloat minY = safe.top + half, maxY = b.height - mBottom - half;
     if (maxX < minX) maxX = minX;
     if (maxY < minY) maxY = minY;
     c.x = MAX(minX, MIN(maxX, c.x));
@@ -783,7 +784,7 @@ static void panel_layout(void) {
             g_gear.frame = CGRectMake(c.x - gw/2, c.y - gw/2, gw, gw);   // 用户拖过的位置（已钳制）
         } else {
             // 默认：右上角图标行下方，再往左 138pt（约 4cm）
-            g_gear.frame = CGRectMake(b.size.width - safe.right - gw - 154, safe.top + 20, gw, gw);
+            g_gear.frame = CGRectMake(b.size.width - safe.right - gw - 154, safe.top + 12, gw, gw);
         }
     }
     if (g_panelBox) {
