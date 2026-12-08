@@ -84,6 +84,7 @@ static BOOL   g_invertX = NO;
 static double g_sAccX = 0, g_sAccY = 0; // 帧级平滑状态
 static double g_fRate  = 0.55;         // 速率低通系数：越小越顺、越大越跟手
 static double g_fYaw = 0, g_fPitch = 0;
+static volatile int g_uiProbe = 1;     // 1=打印设置页结构
 static volatile int g_debug = 0;       // 1=把原始角速度/重力写进日志（标定用）
 
 static BOOL   g_on      = YES;
@@ -410,6 +411,56 @@ static void start_vehicle_watch(void) {
     dispatch_resume(timer);
 }
 
+
+#pragma mark - 设置页探针：把 MPLSetting 的真实结构打出来
+
+static void ui_dump_settings(id vc) {
+    @try {
+        id arr = [vc valueForKey:@"settings"];
+        if (![arr isKindOfClass:[NSArray class]]) {
+            gl_log(@"[ui] settings is %@", NSStringFromClass([arr class]));
+            return;
+        }
+        gl_log(@"[ui] settings count=%lu", (unsigned long)[arr count]);
+        int i = 0;
+        for (id s in arr) {
+            if (i > 40) break;
+            id store = [s valueForKey:@"store"];
+            gl_log(@"[ui] #%d cls=%@ key=%@ title=%@ values=%@ labels=%@ toggle=%@ slider=%@ store=%@",
+                   i, NSStringFromClass([s class]),
+                   [s valueForKey:@"key"], [s valueForKey:@"title"],
+                   [s valueForKey:@"values"], [s valueForKey:@"labels"],
+                   [s valueForKey:@"toggle"], [s valueForKey:@"slider"],
+                   store ? NSStringFromClass([store class]) : @"nil");
+            i++;
+        }
+    } @catch (NSException *e) {
+        gl_log(@"[ui] dump failed: %@", e.reason);
+    }
+}
+
+static IMP g_origBuild = NULL, g_origReload = NULL;
+
+static void gyro_buildSettings(id self, SEL _cmd) {
+    if (g_origBuild) ((void (*)(id, SEL))g_origBuild)(self, _cmd);
+    if (g_uiProbe) ui_dump_settings(self);
+}
+static void gyro_reloadTouchSettings(id self, SEL _cmd) {
+    if (g_origReload) ((void (*)(id, SEL))g_origReload)(self, _cmd);
+    if (g_uiProbe) ui_dump_settings(self);
+}
+
+static void install_ui_probe(void) {
+    Class c = NSClassFromString(@"MPLauncherViewController");
+    if (!c) { gl_log(@"[ui] MPLauncherViewController not found"); return; }
+    Method mb = class_getInstanceMethod(c, @selector(buildSettings));
+    Method mr = class_getInstanceMethod(c, @selector(reloadTouchSettings));
+    if (mb) { g_origBuild = method_setImplementation(mb, (IMP)gyro_buildSettings); }
+    if (mr) { g_origReload = method_setImplementation(mr, (IMP)gyro_reloadTouchSettings); }
+    gl_log(@"[ui] hooked build=%d reload=%d", mb != NULL, mr != NULL);
+    gl_log(@"[ui] probe installed on %@", NSStringFromClass(c));
+}
+
 #pragma mark - 启动
 
 __attribute__((constructor))
@@ -433,6 +484,7 @@ static void gyrolook_init(void) {
     install_hook();
     start_motion();
     start_vehicle_watch();
+    if (g_uiProbe) install_ui_probe();
     gl_log(@"[gyrolook] up: build=%s probe=%d on=%d sens=%.2f invertY=%d os=%@",
           (GYRO_PROBE ? "probe" : "live"), (int)g_probe, (int)g_on, g_sens, (int)g_invertY,
           [[UIDevice currentDevice] systemVersion]);
