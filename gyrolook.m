@@ -76,6 +76,8 @@ static double g_pitch = 0.0;   // 累积：绕屏幕水平轴
 static double g_lastT = 0.0;
 
 static double g_lastFrameCall = 0;   // 最后一次 TouchLookTake 调用时间（判断是否在游戏里）
+static UIWindow *g_panelWin = nil;   // 浮层窗口（供 hook 直接隐藏）
+static UIView   *g_panelBox = nil;   // 面板本体
 static volatile int g_inVehicle = 0;   // 0=步行, 1=在载具里
 static int    g_vehicleMode = 0;       // 0=载具内不叠加 1=减半 2=照常
 static double g_deadzone = 0.03;       // 角速度死区(rad/s)：约 1.7°/s，滤抖不动手
@@ -221,6 +223,10 @@ static void fps_tick(void) {
 
 static int hook_LookTake(float *x, float *y) {
     g_lastFrameCall = CFAbsoluteTimeGetCurrent();
+    if (g_panelWin && !g_panelWin.hidden) {      // 一进游戏就把浮层收掉
+        g_panelWin.hidden = YES;
+        g_panelBox.hidden = YES;
+    }
     fps_tick();
     if (!g_orig || (void *)g_orig == (void *)hook_LookTake) return 0;   // 保险丝
     int ret = g_orig(x, y);                   // 先让游戏拿到它自己那份
@@ -654,10 +660,10 @@ static void ui_sync_values(void) {
 
 #pragma mark - 浮层设置面板（只依赖公开 API）
 
-static UIWindow *g_panelWin = nil;
-static UIView   *g_panelBox = nil;
 static UIButton *g_gear = nil;
 static volatile int g_dragging = 0;
+
+static CGPoint gl_clamp_center(CGPoint c, CGSize b, CGFloat gw, UIEdgeInsets safe);
 
 @interface GLPassthroughWindow : UIWindow
 @end
@@ -676,7 +682,10 @@ static volatile int g_dragging = 0;
     UIView *v = g.view; if (!v) return;
     UIView *sup = v.superview;
     CGPoint t = [g translationInView:sup];
-    v.center = CGPointMake(v.center.x + t.x, v.center.y + t.y);
+    CGPoint c = CGPointMake(v.center.x + t.x, v.center.y + t.y);
+    UIWindow *win = v.window;
+    if (win) c = gl_clamp_center(c, win.bounds.size, v.bounds.size.width, win.safeAreaInsets);
+    v.center = c;
     [g setTranslation:CGPointMake(0, 0) inView:sup];
     g_dragging = 1;
     if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
@@ -729,6 +738,17 @@ static void panel_toggle(void) {
     }
 }
 
+static CGPoint gl_clamp_center(CGPoint c, CGSize b, CGFloat gw, UIEdgeInsets safe) {
+    CGFloat m = 10, half = gw / 2.0;
+    CGFloat minX = m + half, maxX = b.width  - m - half;
+    CGFloat minY = safe.top + m + half, maxY = b.height - m - half;
+    if (maxX < minX) maxX = minX;
+    if (maxY < minY) maxY = minY;
+    c.x = MAX(minX, MIN(maxX, c.x));
+    c.y = MAX(minY, MIN(maxY, c.y));
+    return c;
+}
+
 static void panel_layout(void) {
     if (!g_panelWin) return;
     CGRect b = g_panelWin.bounds;
@@ -737,9 +757,9 @@ static void panel_layout(void) {
         CGFloat gw = 40;
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
         CGFloat sx = [ud floatForKey:@"gyroGearX"], sy = [ud floatForKey:@"gyroGearY"];
-        if (sx > 0 && sy > 0 &&
-            sx < b.size.width - 20 && sy < b.size.height - 20) {
-            g_gear.frame = CGRectMake(sx, sy, gw, gw);      // 用户拖过的位置
+        if (sx > 0 && sy > 0) {
+            CGPoint c = gl_clamp_center(CGPointMake(sx + gw/2, sy + gw/2), b.size, gw, safe);
+            g_gear.frame = CGRectMake(c.x - gw/2, c.y - gw/2, gw, gw);   // 用户拖过的位置（已钳制）
         } else {
             // 默认：右上角图标行下方，再往左 138pt（约 4cm）
             g_gear.frame = CGRectMake(b.size.width - safe.right - gw - 154, safe.top + 64, gw, gw);
