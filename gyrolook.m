@@ -81,7 +81,9 @@ static double g_deadzone = 0.02;       // 每帧低于这个弧度就丢弃（�
 static double g_smoothing = 0.35;      // 0=不平滑 1=完全跟手
 static double g_maxPerFrame = 20.0;    // 单帧限幅，和游戏自身量级一致
 static BOOL   g_invertX = NO;
-static double g_sAccX = 0, g_sAccY = 0; // 平滑状态
+static double g_sAccX = 0, g_sAccY = 0; // 帧级平滑状态
+static double g_fRate  = 0.55;         // 速率低通系数：越小越顺、越大越跟手
+static double g_fYaw = 0, g_fPitch = 0;
 
 static BOOL   g_on      = YES;
 static BOOL   g_probe   = NO;
@@ -107,7 +109,7 @@ static void start_motion(void) {
     g_motion.deviceMotionUpdateInterval = 1.0 / 120.0;    // 120 Hz 采样
 
     __block BOOL first = YES;
-    [g_motion startDeviceMotionUpdatesUsingReferenceFrame:CMAttitudeReferenceFrameXArbitraryCorrectedZVertical
+    [g_motion startDeviceMotionUpdatesUsingReferenceFrame:CMAttitudeReferenceFrameXArbitraryZVertical
                                                   toQueue:g_queue
                                   withHandler:^(CMDeviceMotion *m, NSError *err) {
         if (err || !m) return;
@@ -131,9 +133,13 @@ static void start_motion(void) {
         double srx = R.m11, sry = R.m21, srz = R.m31;
         pitchRate = rx * srx + ry * sry + rz * srz;
 
+        // 速率级低通：先滤角速度，再积分，避免把陀螺仪高频噪声直接送进相机
+        g_fYaw   += g_fRate * (yawRate   - g_fYaw);
+        g_fPitch += g_fRate * (pitchRate - g_fPitch);
+
         os_unfair_lock_lock(&g_lock);
-        g_yaw   += yawRate   * dt;
-        g_pitch += pitchRate * dt;
+        g_yaw   += g_fYaw   * dt;
+        g_pitch += g_fPitch * dt;
         os_unfair_lock_unlock(&g_lock);
     }];
     gl_log(@"[gyrolook] motion started, probe=%d", (int)g_probe);
@@ -285,6 +291,8 @@ static void load_config(void) {
                          "deadzone=0.02\n"
                          "# smoothing     0.2=很顺但有点拖, 0.6=跟手但可能抖\n"
                          "smoothing=0.35\n"
+                         "# filter        角速度低通：0.3=很顺但略拖, 0.7=跟手但可能抖\n"
+                         "filter=0.55\n"
                          "# max_per_frame 单帧最大转角，游戏自身约 20\n"
                          "max_per_frame=20\n"
                          "# vehicle       off=在载具里不转视角, half=减半, full=照常\n"
@@ -309,6 +317,8 @@ static void load_config(void) {
     if (dz >= 0 && dz < 1) g_deadzone = dz;
     double sm = cfg_d(kv, @"smoothing", -1);
     if (sm > 0 && sm <= 1) g_smoothing = sm;
+    double flt = cfg_d(kv, @"filter", -1);
+    if (flt > 0.05 && flt <= 1.0) g_fRate = flt;
     double mx = cfg_d(kv, @"max_per_frame", -1);
     if (mx > 0 && mx <= 200) g_maxPerFrame = mx;
     NSString *vm = kv[@"vehicle"];
@@ -317,8 +327,8 @@ static void load_config(void) {
         else if ([vm isEqualToString:@"half"]) g_vehicleMode = 1;
         else g_vehicleMode = 0;
     }
-    gl_log(@"[gyrolook] cfg: on=%d sens=%.1f invX=%d invY=%d dz=%.3f sm=%.2f max=%.1f veh=%d",
-           (int)g_on, g_sens, (int)g_invertX, (int)g_invertY, g_deadzone, g_smoothing, g_maxPerFrame, g_vehicleMode);
+    gl_log(@"[gyrolook] cfg: on=%d sens=%.1f invX=%d invY=%d dz=%.3f sm=%.2f flt=%.2f max=%.1f veh=%d",
+           (int)g_on, g_sens, (int)g_invertX, (int)g_invertY, g_deadzone, g_smoothing, g_fRate, g_maxPerFrame, g_vehicleMode);
 }
 
 #pragma mark - 载具状态探测（用触摸层自己的转向按钮可见性判断）
