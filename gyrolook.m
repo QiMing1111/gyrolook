@@ -442,27 +442,10 @@ static void ui_dump_settings(id vc) {
 static void ui_dump_settings(id vc);
 static void ui_inject_rows(id vc);
 
-static IMP g_origBuild = NULL, g_origReload = NULL;
-
-static void gyro_buildSettings(id self, SEL _cmd) {
-    if (g_origBuild) ((void (*)(id, SEL))g_origBuild)(self, _cmd);
-    if (g_uiProbe) ui_dump_settings(self);
-    ui_inject_rows(self);
-}
-static void gyro_reloadTouchSettings(id self, SEL _cmd) {
-    if (g_origReload) ((void (*)(id, SEL))g_origReload)(self, _cmd);
-    if (g_uiProbe) ui_dump_settings(self);
-    ui_inject_rows(self);
-}
-
 static void install_ui_probe(void) {
     Class c = NSClassFromString(@"MPLauncherViewController");
     if (!c) { gl_log(@"[ui] MPLauncherViewController not found"); return; }
-    Method mb = class_getInstanceMethod(c, @selector(buildSettings));
-    Method mr = class_getInstanceMethod(c, @selector(reloadTouchSettings));
-    if (mb) { g_origBuild = method_setImplementation(mb, (IMP)gyro_buildSettings); }
-    if (mr) { g_origReload = method_setImplementation(mr, (IMP)gyro_reloadTouchSettings); }
-    gl_log(@"[ui] hooked build=%d reload=%d", mb != NULL, mr != NULL);
+    gl_log(@"[ui] launcher class found: %@", NSStringFromClass(c));
     gl_log(@"[ui] probe installed on %@", NSStringFromClass(c));
 }
 
@@ -470,6 +453,7 @@ static void install_ui_probe(void) {
 #pragma mark - 往启动器设置页插入原生行（MPLSetting）
 
 static id g_rowEnable = nil, g_rowSens = nil, g_rowMirror = nil;
+static volatile int g_dumped = 0;
 
 static id mpl_find(NSArray *arr, NSString *key) {
     for (id s in arr) {
@@ -505,8 +489,37 @@ static id mpl_make(NSArray *arr, NSString *key, NSString *title, NSString *detai
     return s;
 }
 
+static UIViewController *gl_find_vc(UIViewController *root, Class cls, int depth) {
+    if (!root || depth > 6) return nil;
+    if ([root isKindOfClass:cls]) return root;
+    for (UIViewController *c in root.childViewControllers) {
+        UIViewController *hit = gl_find_vc(c, cls, depth + 1);
+        if (hit) return hit;
+    }
+    UIViewController *p = root.presentedViewController;
+    if (p) return gl_find_vc(p, cls, depth + 1);
+    return nil;
+}
+
+static void ui_tick(void) {
+    Class c = NSClassFromString(@"MPLauncherViewController");
+    if (!c) return;
+    id vc = nil;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        UIViewController *hit = gl_find_vc(w.rootViewController, c, 0);
+        if (hit) { vc = hit; break; }
+    }
+    if (!vc) return;
+    if (g_uiProbe && !g_dumped) { g_dumped = 1; ui_dump_settings(vc); }
+    ui_inject_rows(vc);
+}
+
 static void ui_inject_rows(id vc) {
-    if (g_rowEnable && g_rowSens) return;              // 只插一次
+    // 已被重建就重新插一次
+    @try {
+        id arrObj = [vc valueForKey:@"settings"];
+        if ([arrObj isKindOfClass:[NSArray class]] && mpl_find(arrObj, @"gyroLookEnabled")) return;
+    } @catch (NSException *e) {}
     @try {
         id arrObj = [vc valueForKey:@"settings"];
         if (![arrObj isKindOfClass:[NSArray class]]) return;
@@ -582,7 +595,7 @@ static void gyrolook_init(void) {
     if (t2) {
         dispatch_source_set_timer(t2, dispatch_time(DISPATCH_TIME_NOW, 0),
                                   1000ull * NSEC_PER_MSEC, 200ull * NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(t2, ^{ ui_sync_values(); });
+        dispatch_source_set_event_handler(t2, ^{ ui_sync_values(); ui_tick(); });
         dispatch_resume(t2);
     }
     gl_log(@"[gyrolook] up: build=%s probe=%d on=%d sens=%.2f invertY=%d os=%@",
