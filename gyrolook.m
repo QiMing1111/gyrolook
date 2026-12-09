@@ -75,6 +75,9 @@ static double g_yaw   = 0.0;   // 累积：绕世界竖直轴
 static double g_pitch = 0.0;   // 累积：绕屏幕水平轴
 static double g_lastT = 0.0;
 
+static double g_pqw = 1, g_pqx = 0, g_pqy = 0, g_pqz = 0;
+static int    g_hasPQ = 0;
+static volatile int g_mappingDelta = 1;   // 1=四元数增量法（默认） 0=旧的重力法
 static volatile int g_orient = 0;      // UIInterfaceOrientation：1竖 2倒竖 3左横 4右横
 static double g_lastFrameCall = 0;   // 最后一次 TouchLookTake 调用时间（判断是否在游戏里）
 static volatile int g_gameLaunched = 0;   // 点过"开始游戏"、还没回到启动器
@@ -113,6 +116,13 @@ static double g_probeT  = 0.0;
 
 #pragma mark - 采样（后台队列，主线程只读一个结果）
 
+static void gl_qrot(double qw, double qx, double qy, double qz,
+                    double vx, double vy, double vz,
+                    double *ox, double *oy, double *oz);
+static void gl_qmul(double aw,double ax,double ay,double az,
+                    double bw,double bx,double by,double bz,
+                    double *ow,double *ox,double *oy,double *oz);
+
 static void gyro_start_calib(void) {
     g_calN = 0; g_calSumX = 0.0; g_calSumY = 0.0; g_calSumZ = 0.0; g_calibrating = 1;
     gl_log(@"[gyro] calibrating bias — keep the device still (2s)");
@@ -135,96 +145,94 @@ static void start_motion(void) {
     gyro_start_calib();
     [g_motion startDeviceMotionUpdatesUsingReferenceFrame:CMAttitudeReferenceFrameXArbitraryZVertical
                                                   toQueue:g_queue
-                                  withHandler:^(CMDeviceMotion *m, NSError *err) {
+                                              withHandler:^(CMDeviceMotion *m, NSError *err) {
         if (err || !m) return;
         double now = CFAbsoluteTimeGetCurrent();
         double dt  = now - g_lastT;
         g_lastT = now;
-        if (first || dt <= 0.0 || dt > 0.25) { dt = 1.0 / 120.0; first = NO; }
+        if (dt <= 0.0 || dt > 0.25) dt = 1.0/120.0;
 
-        // ---- 设备三轴原始角速度 ----
         double wx = m.rotationRate.x, wy = m.rotationRate.y, wz = m.rotationRate.z;
 
-        // 1) 零偏校准（在设备轴上做，换姿势也不会残留）
+        // ---------- 1. 零偏：设备三轴校准 ----------
         if (g_calibrating) {
             g_calSumX += wx; g_calSumY += wy; g_calSumZ += wz; g_calN++;
             if (g_calN >= GYRO_CAL_SAMPLES) {
-                double bx = g_calSumX / g_calN, by = g_calSumY / g_calN, bz = g_calSumZ / g_calN;
-                if (fabs(bx) < 0.3 && fabs(by) < 0.3 && fabs(bz) < 0.3) {
-                    g_bx = bx; g_by = by; g_bz = bz;
-                    gl_log(@"[gyro] bias X=%.5f Y=%.5f Z=%.5f rad/s", bx, by, bz);
+                double bx = g_calSumX/g_calN, by = g_calSumY/g_calN, bz = g_calSumZ/g_calN;
+                if (fabs(bx)<0.3 && fabs(by)<0.3 && fabs(bz)<0.3) {
+                    g_bx=bx; g_by=by; g_bz=bz;
+                    gl_log(@"[gyro] bias X=%.5f Y=%.5f Z=%.5f", bx, by, bz);
                 } else {
-                    gl_log(@"[gyro] calibrate skipped (moved): %.3f %.3f %.3f", bx, by, bz);
+                    gl_log(@"[gyro] calib skipped (moved)");
                 }
                 g_calibrating = 0;
             }
+            os_unfair_lock_lock(&g_lock); g_yaw = 0; g_pitch = 0; os_unfair_lock_unlock(&g_lock);
+            return;
         }
         wx -= g_bx; wy -= g_by; wz -= g_bz;
 
-        // 2) 世界竖直轴
-        double ux = -m.gravity.x, uy = -m.gravity.y, uz = -m.gravity.z;
-        double un = sqrt(ux*ux + uy*uy + uz*uz);
-        if (un < 0.15) { ux = 0; uy = 1; uz = 0; un = 1; }
-        ux /= un; uy /= un; uz /= un;
-
-        // 3) 俯仰轴 = up × 屏幕法线（长度稳定，不会随姿势衰减）
-        //    符号由"屏幕右边缘"决定，界面方向给的是绝对参照，不会每局随机。
-        double ax = 1.0, ay = 0.0;
+        // ---------- 2. 屏幕右方向（设备系，由界面方向决定） ----------
+        double sx = 1.0, sy = 0.0;
         switch (g_orient) {
-            case 1: ax =  1.0; ay =  0.0; break;   // 竖屏
-            case 2: ax = -1.0; ay =  0.0; break;   // 倒竖
-            case 3: ax =  0.0; ay = -1.0; break;   // 左横
-            case 4: ax =  0.0; ay =  1.0; break;   // 右横
-            default: ax = 1.0; ay = 0.0; break;
-        }
-        double cx = uy, cy2 = -ux;                  // up × (0,0,1)
-        double cn = sqrt(cx*cx + cy2*cy2);
-        double yawRate, pitchRate;
-        yawRate = -(wx*ux + wy*uy + wz*uz);
-        if (cn > 0.15) {
-            cx /= cn; cy2 /= cn;
-            if (cx*ax + cy2*ay < 0.0) { cx = -cx; cy2 = -cy2; }   // 与屏幕右边缘同向
-            pitchRate = wx*cx + wy*cy2;
-        } else {
-            // 屏幕几乎平放：法线接近竖直，改用界面方向的轴投影兜底
-            double d = ux*ax + uy*ay;
-            double rx = ax - ux*d, ry = ay - uy*d, rz = -uz*d;
-            double rn = sqrt(rx*rx + ry*ry + rz*rz);
-            if (rn > 0.2) pitchRate = (wx*rx + wy*ry + wz*rz) / rn;
-            else          pitchRate = wy;
+            case 1: sx =  1.0; sy =  0.0; break;
+            case 2: sx = -1.0; sy =  0.0; break;
+            case 3: sx =  0.0; sy = -1.0; break;
+            case 4: sx =  0.0; sy =  1.0; break;
         }
 
-        // 速率级低通：先滤角速度，再积分，避免把陀螺仪高频噪声直接送进相机
+        double yawRate = 0.0, pitchRate = 0.0;
+
+        if (g_mappingDelta) {
+            // ---------- 3A. 四元数增量法：直接问"这一帧转了多少、绕哪根轴" ----------
+            double qw = m.attitude.quaternion.w, qx = m.attitude.quaternion.x;
+            double qy = m.attitude.quaternion.y, qz = m.attitude.quaternion.z;
+            if (!g_hasPQ) { g_pqw=qw; g_pqx=qx; g_pqy=qy; g_pqz=qz; g_hasPQ=1; }
+
+            double dw,dx,dy,dz;
+            gl_qmul(qw,qx,qy,qz, g_pqw,-g_pqx,-g_pqy,-g_pqz, &dw,&dx,&dy,&dz);
+            if (dw < 0) { dw=-dw; dx=-dx; dy=-dy; dz=-dz; }
+            double ang = 2.0*acos(fmax(-1.0, fmin(1.0, dw)));
+            double sn  = sqrt(fmax(0.0, 1.0 - dw*dw));
+            double axx = sn>1e-6 ? dx/sn : 0.0;
+            double ayy = sn>1e-6 ? dy/sn : 0.0;
+            double azz = sn>1e-6 ? dz/sn : 0.0;
+            double rate = dt>1e-4 ? ang/dt : 0.0;
+
+            double rwx, rwy, rwz;
+            gl_qrot(qw,qx,qy,qz, sx, sy, 0.0, &rwx, &rwy, &rwz);
+
+            yawRate   = -(azz) * rate;
+            pitchRate =  (axx*rwx + ayy*rwy + azz*rwz) * rate;
+
+            g_pqw=qw; g_pqx=qx; g_pqy=qy; g_pqz=qz;
+        } else {
+            // ---------- 3B. 旧法（仅用于对比，mapping=0） ----------
+            double ux = -m.gravity.x, uy = -m.gravity.y, uz = -m.gravity.z;
+            double un = sqrt(ux*ux+uy*uy+uz*uz);
+            if (un < 0.15) { ux=0; uy=1; uz=0; un=1; }
+            ux/=un; uy/=un; uz/=un;
+            double cx = uy, cy2 = -ux, cn = sqrt(cx*cx+cy2*cy2);
+            yawRate = -(wx*ux + wy*uy + wz*uz);
+            if (cn > 0.15) {
+                cx/=cn; cy2/=cn;
+                if (cx*sx + cy2*sy < 0.0) { cx=-cx; cy2=-cy2; }
+                pitchRate = wx*cx + wy*cy2;
+            } else {
+                pitchRate = wz;
+            }
+        }
+
+        // ---------- 4. 低通 → 死区 → 积分 ----------
         g_fYaw   += g_fRate * (yawRate   - g_fYaw);
         g_fPitch += g_fRate * (pitchRate - g_fPitch);
-
-        // 3) 死区（此时才是"真的没动"）
         if (fabs(g_fYaw)   < g_deadzone) g_fYaw   = 0.0;
         if (fabs(g_fPitch) < g_deadzone) g_fPitch = 0.0;
 
-        // 精准瞄准曲线：慢速段额外增益，快速段保持不变
-        //   k = 1 + (gain-1) * exp(-|rate| / ref)
-        //   越小越慢 → 越接近 gain；越大越快 → 趋近 1
         if (g_precGain > 1.0001) {
             double ay = fabs(g_fYaw), ap = fabs(g_fPitch);
-            double ky = 1.0 + (g_precGain - 1.0) * exp(-ay / g_precRef);
-            double kp = 1.0 + (g_precGain - 1.0) * exp(-ap / g_precRef);
-            g_fYaw   *= ky;
-            g_fPitch *= kp;
-        }
-
-        if (g_debug) {
-            static double tLog = 0; static double accW[3] = {0,0,0};
-            accW[0] += wx; accW[1] += wy; accW[2] += wz;
-            static int nS = 0; nS++;
-            double nowT = CFAbsoluteTimeGetCurrent();
-            if (tLog == 0) tLog = nowT;
-            if (nowT - tLog >= 0.5) {
-                gl_log(@"[dbg] w=(%.2f,%.2f,%.2f) g=(%.2f,%.2f,%.2f) yaw=%.2f pitch=%.2f n=%d",
-                       accW[0]/nS, accW[1]/nS, accW[2]/nS,
-                       m.gravity.x, m.gravity.y, m.gravity.z, g_fYaw, g_fPitch, nS);
-                accW[0]=accW[1]=accW[2]=0; nS=0; tLog=nowT;
-            }
+            g_fYaw   *= 1.0 + (g_precGain-1.0)*exp(-ay/g_precRef);
+            g_fPitch *= 1.0 + (g_precGain-1.0)*exp(-ap/g_precRef);
         }
 
         os_unfair_lock_lock(&g_lock);
@@ -464,6 +472,8 @@ static void load_config(void) {
                          "# invert_x / invert_y  方向反了就改成 1\n"
                          "invert_x=0\n"
                          "invert_y=0\n"
+                         "# mapping        1=四元数增量法(推荐)  0=旧的裁剪重力法\n"
+                         "mapping=1\n"
                          "# fine_step      攒够多少个视角单位才发一步（0.3~1.0，越小越细腻）\n"
                          "fine_step=0\n"
                          "# precision_gain 慢速(精准瞄准)增益：2~5，太大会让静止时容易漂\n"
@@ -521,6 +531,7 @@ static void load_config(void) {
     if (sm > 0 && sm <= 1) g_smoothing = sm;
     if (kv[@"debug"]) g_debug = ([kv[@"debug"] intValue] != 0);
     if (kv[@"fps_log"]) g_fpsLog = ([kv[@"fps_log"] intValue] != 0);
+    if (kv[@"mapping"]) g_mappingDelta = ([kv[@"mapping"] intValue] != 0);
     double fs = cfg_d(kv, @"fine_step", -1);
     if (fs > 0.05 && fs <= 5.0) g_fineStep = fs;
     double pg = cfg_d(kv, @"precision_gain", -1);
@@ -808,6 +819,30 @@ static void ui_sync_values(void) {
     } @catch (NSException *e) {}
 }
 
+
+
+#pragma mark - 四元数工具（姿态增量法）
+
+static void gl_qrot(double qw, double qx, double qy, double qz,
+                    double vx, double vy, double vz,
+                    double *ox, double *oy, double *oz) {
+    // v' = q * v * q^-1
+    double tx = 2.0*(qy*vz - qz*vy);
+    double ty = 2.0*(qz*vx - qx*vz);
+    double tz = 2.0*(qx*vy - qy*vx);
+    *ox = vx + qw*tx + (qy*tz - qz*ty);
+    *oy = vy + qw*ty + (qz*tx - qx*tz);
+    *oz = vz + qw*tz + (qx*ty - qy*tx);
+}
+
+static void gl_qmul(double aw,double ax,double ay,double az,
+                    double bw,double bx,double by,double bz,
+                    double *ow,double *ox,double *oy,double *oz) {
+    *ow = aw*bw - ax*bx - ay*by - az*bz;
+    *ox = aw*bx + ax*bw + ay*bz - az*by;
+    *oy = aw*by - ax*bz + ay*bw + az*bx;
+    *oz = aw*bz + ax*by - ay*bx + az*bw;
+}
 
 #pragma mark - 浮层设置面板（只依赖公开 API）
 
