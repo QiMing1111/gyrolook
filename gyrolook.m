@@ -8,6 +8,8 @@
 #import <Foundation/Foundation.h>
 #import <CoreMotion/CoreMotion.h>
 #import <UIKit/UIKit.h>
+#import <WebKit/WebKit.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #import <mach/mach.h>
 #import <mach-o/dyld.h>
@@ -24,6 +26,10 @@
 #define GYRO_CAL_SAMPLES 240          // 120Hz 下约 2 秒
 
 // ---------------- 全局状态 ----------------
+static volatile int g_autoGuest = 2;    // 0关 1仅无token 2全部自动跳过
+static volatile int g_manualOpen = 0;
+static __weak id  g_launcherVC = nil;
+static char g_panelDoneKey;
 static double g_lastFrameCall = 0;
 static volatile int g_gameLaunched = 0;
 
@@ -87,7 +93,7 @@ static void load_config(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *p = cfg_path();
     if (![fm fileExistsAtPath:p]) {
-        NSString *def = @"config_version=4\n"
+        NSString *def = @"config_version=5\n"
                          "enabled=1\n"
                          "sensitivity=100\n"
                          "invert_x=0\n"
@@ -95,6 +101,7 @@ static void load_config(void) {
                          "deadzone=0.006\n"
                          "filter=0.55\n"
                          "max_per_frame=20\n"
+                         "auto_guest=2\n"
                          "fps_log=1\n"
                          "fps_drop=45\n";
         [def writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -115,6 +122,7 @@ static void load_config(void) {
         load_config();
         return;
     }
+    if (kv[@"auto_guest"])     g_autoGuest = ([kv[@"auto_guest"] intValue]);
     if (kv[@"enabled"])        g_on = ([kv[@"enabled"] intValue] != 0);
     if (kv[@"invert_x"])       g_invertX = ([kv[@"invert_x"] intValue] != 0);
     if (kv[@"invert_y"])       g_invertY = ([kv[@"invert_y"] intValue] != 0);
@@ -306,6 +314,7 @@ static void install_hook(void) {
 }
 
 // ---------------- 浮层面板 ----------------
+static void gl_manual_account(void);   // 前置声明：面板按钮要用
 static UIWindow *g_panelWin = nil;
 static UIView   *g_panelBox = nil;
 static UIButton *g_gear = nil;
@@ -405,7 +414,7 @@ static void panel_layout(void) {
         }
     }
     if (g_panelBox) {
-        CGFloat w = 340, h = 300;
+        CGFloat w = 340, h = 360;
         g_panelBox.frame = CGRectMake((b.size.width - w) / 2, (b.size.height - h) / 2, w, h);
     }
 }
@@ -440,7 +449,7 @@ static void panel_build(UIWindowScene *scene) {
     g_gear = gear;
     [root addSubview:gear];
 
-    CGFloat w = 340, h = 300, y = 18;
+    CGFloat w = 340, h = 360, y = 18;
     g_panelBox = [[UIView alloc] initWithFrame:CGRectMake((scr.size.width - w)/2, (scr.size.height - h)/2, w, h)];
     g_panelBox.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.96];
     g_panelBox.layer.cornerRadius = 18;
@@ -485,7 +494,18 @@ static void panel_build(UIWindowScene *scene) {
     [g_swInvY addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { panel_apply(); }]
        forControlEvents:UIControlEventValueChanged];
     [g_panelBox addSubview:l3]; [g_panelBox addSubview:g_swInvY];
-    y += 44;
+    y += 40;
+
+    UIButton *acct = [UIButton buttonWithType:UIButtonTypeSystem];
+    acct.frame = CGRectMake(20, y, 160, 26);
+    [acct setTitle:@"打开账号面板" forState:UIControlStateNormal];
+    acct.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    acct.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    acct.tintColor = [UIColor colorWithRed:0.35 green:0.62 blue:1.0 alpha:1.0];
+    [acct addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { gl_manual_account(); }]
+        forControlEvents:UIControlEventTouchUpInside];
+    [g_panelBox addSubview:acct];
+    y += 36;
 
     UIButton *cal = [UIButton buttonWithType:UIButtonTypeSystem];
     cal.frame = CGRectMake(20, y, 160, 26);
@@ -539,6 +559,55 @@ static void panel_tick(void) {
     }
 }
 
+
+// ---------------- 账号面板：自动走"Play offline" ----------------
+static void (*g_origDidFinish)(id, SEL, id, id);
+
+static void gl_didFinish(id self, SEL _cmd, id webView, id nav) {
+    if (g_origDidFinish) g_origDidFinish(self, _cmd, webView, nav);
+    if (!g_autoGuest || g_manualOpen) return;
+    if (g_autoGuest == 1) {                      // 仅无 token 时
+        id cls = NSClassFromString(@"BPAccountSession");
+        if (cls) {
+            id sess = objc_msgSend(cls, sel_registerName("shared"));
+            if (sess && [[sess valueForKey:@"hasToken"] boolValue]) return;
+        }
+    }
+    NSNumber *done = objc_getAssociatedObject(self, &g_panelDoneKey);
+    if (done.boolValue) return;
+    objc_setAssociatedObject(self, &g_panelDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    gl_log(@"[account] auto-guest (mode=%d)", (int)g_autoGuest);
+    [webView evaluateJavaScript:@"bridge.postMessage({id:0,action:'guest',values:{}});"
+              completionHandler:^(id _Nullable r, NSError *_Nullable e) {
+        gl_log(@"[account] guest injected err=%@", e ? e.localizedDescription : @"none");
+    }];
+}
+
+static void gl_manual_account(void) {
+    g_manualOpen = 1;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0*NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ g_manualOpen = 0; });
+    id vc = g_launcherVC;
+    if (vc) {
+        void (*fn)(id, SEL) = (void (*)(id, SEL))[vc methodForSelector:@selector(showAccount)];
+        if (fn) { fn(vc, @selector(showAccount)); return; }
+    }
+    gl_log(@"[account] launcher VC unavailable for manual open");
+}
+
+static void install_account_hooks(void) {
+    Class c = NSClassFromString(@"BPAccountPanel");
+    if (!c) { gl_log(@"[account] BPAccountPanel not found"); return; }
+    Method m = class_getInstanceMethod(c, @selector(webView:didFinishNavigation:));
+    if (m) {
+        g_origDidFinish = (void (*)(id, SEL, id, id))method_setImplementation(m, (IMP)gl_didFinish);
+    } else {
+        class_addMethod(c, @selector(webView:didFinishNavigation:), (IMP)gl_didFinish, "v@:@@");
+    }
+    gl_log(@"[account] panel hook installed, auto_guest=%d", (int)g_autoGuest);
+}
+
 // ---------------- 启动器钩子：开始游戏时收起浮层 ----------------
 static void (*g_origLaunch)(id, SEL, id);
 static void (*g_origVDA)(id, SEL, BOOL);
@@ -549,6 +618,7 @@ static void gl_launch(id self, SEL _cmd, id sender) {
     if (g_origLaunch) g_origLaunch(self, _cmd, sender);
 }
 static void gl_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    g_launcherVC = self;                       // 记住启动器实例，供"手动打开账号面板"用
     if (g_origVDA) g_origVDA(self, _cmd, animated);
     g_gameLaunched = 0;
     if (g_panelWin) g_panelWin.hidden = NO;
@@ -585,6 +655,19 @@ static void gyrolook_init(void) {
             }
         });
         dispatch_resume(bt);
+    }
+
+    dispatch_source_t ac = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                  dispatch_get_main_queue());
+    if (ac) {
+        __block int at = 0;
+        dispatch_source_set_timer(ac, dispatch_time(DISPATCH_TIME_NOW, 0),
+                                  300ull * NSEC_PER_MSEC, 100ull * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(ac, ^{
+            if (NSClassFromString(@"BPAccountPanel")) { install_account_hooks(); dispatch_source_cancel(ac); return; }
+            if (++at > 40) dispatch_source_cancel(ac);
+        });
+        dispatch_resume(ac);
     }
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
