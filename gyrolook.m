@@ -80,8 +80,10 @@ static UIWindow *g_panelWin = nil;   // 浮层窗口（供 hook 直接隐藏）
 static UIView   *g_panelBox = nil;   // 面板本体
 static volatile int g_inVehicle = 0;   // 0=步行, 1=在载具里
 static int    g_vehicleMode = 0;       // 0=载具内不叠加 1=减半 2=照常
-static double g_deadzone = 0.02;       // 角速度死区(rad/s)，约 1.1°/s（零偏已扣除后）
-static double g_precGain = 3.0;        // 慢速增益：微小转动放大倍数
+static double g_deadzone = 0.02;       // 角速度门限(rad/s)，约 1.1°/s
+static double g_precGain = 1.0;        // 增益默认关闭（正是它导致了自转）
+static double g_fineStep = 0.5;         // 攒够这么多"视角单位"才发一步
+static double g_fineBufX = 0.0, g_fineBufY = 0.0;
 static double g_precRef  = 0.15;
 static double g_biasY = 0.0, g_biasP = 0.0;   // 陀螺仪零偏(rad/s)
 static volatile int g_calibrating = 0;
@@ -299,7 +301,11 @@ static int hook_LookTake(float *x, float *y) {
     cp = g_pitch; g_pitch = 0.0;
     os_unfair_lock_unlock(&g_lock);
 
-    if (cy == 0.0 && cp == 0.0) { g_sAccX = 0.0; g_sAccY = 0.0; return ret; }
+    if (cy == 0.0 && cp == 0.0) {
+        g_sAccX = 0.0; g_sAccY = 0.0;
+        g_fineBufX *= 0.85; g_fineBufY *= 0.85;   // 静止时清掉残量，避免"最后一动"留下尾巴
+        return ret;
+    }
 
     g_sAccX += g_smoothing * (cy - g_sAccX);   // 一阶低通
     g_sAccY += g_smoothing * (cp - g_sAccY);
@@ -307,9 +313,34 @@ static int hook_LookTake(float *x, float *y) {
     double scale = g_sens;
     if (g_inVehicle && g_vehicleMode == 1) scale *= 0.5;
 
-    float addX = (float)(g_sAccX * scale * (g_invertX ? -1.0 : 1.0));
-    float addY = (float)(g_sAccY * scale * (g_invertY ? -1.0 : 1.0));
-    if (!isfinite(addX) || !isfinite(addY)) return ret;
+    double dx = g_sAccX * scale * (g_invertX ? -1.0 : 1.0);
+    double dy = g_sAccY * scale * (g_invertY ? -1.0 : 1.0);
+    if (!isfinite(dx) || !isfinite(dy)) return ret;
+
+    // 攒步：微小转动先累积，够一个最小步长才发出去。
+    // 好处是静止时缓冲为 0，不会给相机任何"持续输入"，也就没有惯性自转。
+    g_fineBufX += dx;
+    g_fineBufY += dy;
+    double outX = 0.0, outY = 0.0;
+    if (fabs(g_fineBufX) >= g_fineStep) {
+        double n = (g_fineBufX > 0) ? floor(g_fineBufX / g_fineStep)
+                                    : ceil(g_fineBufX / g_fineStep);
+        outX = n * g_fineStep;
+        g_fineBufX -= outX;
+    }
+    if (fabs(g_fineBufY) >= g_fineStep) {
+        double n = (g_fineBufY > 0) ? floor(g_fineBufY / g_fineStep)
+                                    : ceil(g_fineBufY / g_fineStep);
+        outY = n * g_fineStep;
+        g_fineBufY -= outY;
+    }
+    if (outX == 0.0 && outY == 0.0) {          // 没攒够就不发；顺手衰减，防长期累积成漂移
+        g_fineBufX *= 0.9;
+        g_fineBufY *= 0.9;
+        return ret;
+    }
+    float addX = (float)outX;
+    float addY = (float)outY;
 
     float LIM = (float)g_maxPerFrame;          // 单帧限幅，甩手不瞬移
     if (addX >  LIM) addX =  LIM;   if (addX < -LIM) addX = -LIM;
@@ -405,8 +436,10 @@ static void load_config(void) {
                          "# invert_x / invert_y  方向反了就改成 1\n"
                          "invert_x=0\n"
                          "invert_y=0\n"
+                         "# fine_step      攒够多少个视角单位才发一步（0.3~1.0，越小越细腻）\n"
+                         "fine_step=0.5\n"
                          "# precision_gain 慢速(精准瞄准)增益：2~5，太大会让静止时容易漂\n"
-                         "precision_gain=3.0\n"
+                         "precision_gain=1.0\n"
                          "# precision_ref  开始增益的角速度(rad/s)，越小只有越慢才放大\n"
                          "precision_ref=0.15\n"
                          "# deadzone      角速度死区(rad/s)：0.02 默认；静止仍漂就加到 0.03~0.05\n"
@@ -447,6 +480,8 @@ static void load_config(void) {
     if (sm > 0 && sm <= 1) g_smoothing = sm;
     if (kv[@"debug"]) g_debug = ([kv[@"debug"] intValue] != 0);
     if (kv[@"fps_log"]) g_fpsLog = ([kv[@"fps_log"] intValue] != 0);
+    double fs = cfg_d(kv, @"fine_step", -1);
+    if (fs > 0.05 && fs <= 5.0) g_fineStep = fs;
     double pg = cfg_d(kv, @"precision_gain", -1);
     if (pg >= 1.0 && pg <= 10.0) g_precGain = pg;
     double pr = cfg_d(kv, @"precision_ref", -1);
