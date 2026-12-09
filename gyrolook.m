@@ -186,26 +186,6 @@ static void start_motion(void) {
         g_fYaw   += g_fRate * (yawRate   - g_fYaw);
         g_fPitch += g_fRate * (pitchRate - g_fPitch);
 
-        // 1) 零偏校准：静止采样取平均
-        if (g_calibrating) {
-            g_calSumY += g_fYaw; g_calSumP += g_fPitch; g_calN++;
-            if (g_calN >= GYRO_CAL_SAMPLES) {
-                double by = g_calSumY / g_calN, bp = g_calSumP / g_calN;
-                if (fabs(by) < 0.25 && fabs(bp) < 0.25) {
-                    g_biasY = by; g_biasP = bp;
-                    gl_log(@"[gyro] bias yaw=%.5f pitch=%.5f rad/s", by, bp);
-                } else {
-                    gl_log(@"[gyro] calibrate skipped (moved): %.3f %.3f", by, bp);
-                }
-                g_calibrating = 0;
-            }
-            g_fYaw = 0.0; g_fPitch = 0.0;      // 校准期间不输出
-        }
-
-        // 2) 减掉零偏
-        g_fYaw   -= g_biasY;
-        g_fPitch -= g_biasP;
-
         // 3) 死区（此时才是"真的没动"）
         if (fabs(g_fYaw)   < g_deadzone) g_fYaw   = 0.0;
         if (fabs(g_fPitch) < g_deadzone) g_fPitch = 0.0;
