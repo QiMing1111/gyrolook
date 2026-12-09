@@ -569,7 +569,7 @@ static void gl_didFinish(id self, SEL _cmd, id webView, id nav) {
     if (g_autoGuest == 1) {                      // 仅无 token 时
         id cls = NSClassFromString(@"BPAccountSession");
         if (cls) {
-            id sess = objc_msgSend(cls, sel_registerName("shared"));
+            id sess = ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("shared"));
             if (sess && [[sess valueForKey:@"hasToken"] boolValue]) return;
         }
     }
