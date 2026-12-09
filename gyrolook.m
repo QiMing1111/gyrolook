@@ -166,20 +166,22 @@ static void start_motion(void) {
         if (un < 0.15) { ux = 0; uy = 1; uz = 0; un = 1; }
         ux /= un; uy /= un; uz /= un;
 
-        // 3) 屏幕右方向 = 设备 x 轴去掉竖直分量（不会像 up×z 那样在水平时退化翻转）
-        double rx = 1.0 - ux*ux, ry = -ux*uy, rz = -ux*uz;
-        double rn = sqrt(rx*rx + ry*ry + rz*rz);
-        if (rn < 0.2) {                      // 设备侧立时退化，改用设备 y 轴
-            rx = -uy*ux; ry = 1.0 - uy*uy; rz = -uy*uz;
-            rn = sqrt(rx*rx + ry*ry + rz*rz);
-        }
+        // 3) 屏幕右方向 = up × 设备z轴（v30 的基，手感已验证）
+        //    平板接近水平时这个叉乘会退化甚至翻号，用"与上一帧同向"来保证连续。
+        static double prX = 1.0, prY = 0.0, prZ = 0.0;
+        double cx = uy, cy2 = -ux, cz = 0.0;      // up × (0,0,1)
+        double cn = sqrt(cx*cx + cy2*cy2);
         double yawRate, pitchRate;
-        if (rn > 0.05) {
-            rx /= rn; ry /= rn; rz /= rn;
+        if (cn > 0.15) {
+            cx /= cn; cy2 /= cn;
+            if (cx*prX + cy2*prY < 0.0) { cx = -cx; cy2 = -cy2; }   // 保持与上一帧同向，防翻号
+            prX = cx; prY = cy2; prZ = 0.0;
             yawRate   = -(wx*ux + wy*uy + wz*uz);
-            pitchRate =  (wx*rx + wy*ry + wz*rz);
+            pitchRate =  (wx*cx + wy*cy2);
         } else {
-            yawRate = -wz; pitchRate = wy;
+            // 设备几乎水平：右方向不可靠，沿用上一帧的轴
+            yawRate   = -(wx*ux + wy*uy + wz*uz);
+            pitchRate =  (wx*prX + wy*prY + wz*prZ);
         }
 
         // 速率级低通：先滤角速度，再积分，避免把陀螺仪高频噪声直接送进相机
