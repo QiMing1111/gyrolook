@@ -80,7 +80,9 @@ static UIWindow *g_panelWin = nil;   // 浮层窗口（供 hook 直接隐藏）
 static UIView   *g_panelBox = nil;   // 面板本体
 static volatile int g_inVehicle = 0;   // 0=步行, 1=在载具里
 static int    g_vehicleMode = 0;       // 0=载具内不叠加 1=减半 2=照常
-static double g_deadzone = 0.03;       // 角速度死区(rad/s)：约 1.7°/s，滤抖不动手
+static double g_deadzone = 0.006;      // 角速度死区(rad/s)，约 0.34°/s
+static double g_precGain = 3.0;        // 慢速增益：微小转动放大倍数
+static double g_precRef  = 0.15;       // rad/s，低于这个速度开始放大（约 8.6°/s）
 static double g_smoothing = 0.5;      // 0=不平滑 1=完全跟手
 static double g_maxPerFrame = 20.0;    // 单帧限幅，和游戏自身量级一致
 static BOOL   g_invertX = NO;
@@ -157,6 +159,17 @@ static void start_motion(void) {
         // 死区作用在"角速度"上：慢慢转也要能动，只是滤掉静止时的漂移
         if (fabs(g_fYaw)   < g_deadzone) g_fYaw   = 0.0;
         if (fabs(g_fPitch) < g_deadzone) g_fPitch = 0.0;
+
+        // 精准瞄准曲线：慢速段额外增益，快速段保持不变
+        //   k = 1 + (gain-1) * exp(-|rate| / ref)
+        //   越小越慢 → 越接近 gain；越大越快 → 趋近 1
+        if (g_precGain > 1.0001) {
+            double ay = fabs(g_fYaw), ap = fabs(g_fPitch);
+            double ky = 1.0 + (g_precGain - 1.0) * exp(-ay / g_precRef);
+            double kp = 1.0 + (g_precGain - 1.0) * exp(-ap / g_precRef);
+            g_fYaw   *= ky;
+            g_fPitch *= kp;
+        }
 
         if (g_debug) {
             static double tLog = 0; static double accW[3] = {0,0,0};
@@ -361,8 +374,12 @@ static void load_config(void) {
                          "# invert_x / invert_y  方向反了就改成 1\n"
                          "invert_x=0\n"
                          "invert_y=0\n"
-                         "# deadzone      角速度死区(rad/s)，静止漂移就加大(0.03~0.08)，慢速不响应就减小\n"
-                         "deadzone=0.03\n"
+                         "# precision_gain 慢速(精准瞄准)增益：2~5，太大会让静止时容易漂\n"
+                         "precision_gain=3.0\n"
+                         "# precision_ref  开始增益的角速度(rad/s)，越小只有越慢才放大\n"
+                         "precision_ref=0.15\n"
+                         "# deadzone      角速度死区(rad/s)：0.006 默认；静止漂移就加到 0.02~0.05\n"
+                         "deadzone=0.006\n"
                          "# smoothing     0.2=很顺但有点拖, 0.6=跟手但可能抖\n"
                          "smoothing=0.5\n"
                          "# fps_log       1=每 30 秒记录一次帧率统计\n"
@@ -399,6 +416,10 @@ static void load_config(void) {
     if (sm > 0 && sm <= 1) g_smoothing = sm;
     if (kv[@"debug"]) g_debug = ([kv[@"debug"] intValue] != 0);
     if (kv[@"fps_log"]) g_fpsLog = ([kv[@"fps_log"] intValue] != 0);
+    double pg = cfg_d(kv, @"precision_gain", -1);
+    if (pg >= 1.0 && pg <= 10.0) g_precGain = pg;
+    double pr = cfg_d(kv, @"precision_ref", -1);
+    if (pr > 0.01 && pr < 2.0) g_precRef = pr;
     double dl = cfg_d(kv, @"fps_drop", -1);
     if (dl > 1 && dl < 200) g_fpsDropLine = dl;
     double flt = cfg_d(kv, @"filter", -1);
