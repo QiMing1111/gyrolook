@@ -167,29 +167,31 @@ static void start_motion(void) {
         if (un < 0.15) { ux = 0; uy = 1; uz = 0; un = 1; }
         ux /= un; uy /= un; uz /= un;
 
-        // 3) 屏幕右方向：由界面方向决定用设备哪根轴，再投影到水平面
-        //    UIInterfaceOrientation: 1=竖 2=倒竖 3=左横(Home右) 4=右横(Home左)
+        // 3) 俯仰轴 = up × 屏幕法线（长度稳定，不会随姿势衰减）
+        //    符号由"屏幕右边缘"决定，界面方向给的是绝对参照，不会每局随机。
         double ax = 1.0, ay = 0.0;
         switch (g_orient) {
-            case 1: ax =  1.0; ay =  0.0; break;   // 竖屏：右 = +x
-            case 2: ax = -1.0; ay =  0.0; break;   // 倒竖：右 = -x
-            case 3: ax =  0.0; ay = -1.0; break;   // 左横：右 = -y
-            case 4: ax =  0.0; ay =  1.0; break;   // 右横：右 = +y
+            case 1: ax =  1.0; ay =  0.0; break;   // 竖屏
+            case 2: ax = -1.0; ay =  0.0; break;   // 倒竖
+            case 3: ax =  0.0; ay = -1.0; break;   // 左横
+            case 4: ax =  0.0; ay =  1.0; break;   // 右横
             default: ax = 1.0; ay = 0.0; break;
         }
-        double rx = ax - ux * (ux*ax + uy*ay);
-        double ry = ay - uy * (ux*ax + uy*ay);
-        double rz =    - uz * (ux*ax + uy*ay);
-        double rn = sqrt(rx*rx + ry*ry + rz*rz);
-
+        double cx = uy, cy2 = -ux;                  // up × (0,0,1)
+        double cn = sqrt(cx*cx + cy2*cy2);
         double yawRate, pitchRate;
         yawRate = -(wx*ux + wy*uy + wz*uz);
-        if (rn > 0.2) {
-            rx /= rn; ry /= rn; rz /= rn;
-            pitchRate = wx*rx + wy*ry + wz*rz;
+        if (cn > 0.15) {
+            cx /= cn; cy2 /= cn;
+            if (cx*ax + cy2*ay < 0.0) { cx = -cx; cy2 = -cy2; }   // 与屏幕右边缘同向
+            pitchRate = wx*cx + wy*cy2;
         } else {
-            // 该轴几乎竖直（平板侧立）：退回设备 z 轴投影，避免除零
-            pitchRate = wz;
+            // 屏幕几乎平放：法线接近竖直，改用界面方向的轴投影兜底
+            double d = ux*ax + uy*ay;
+            double rx = ax - ux*d, ry = ay - uy*d, rz = -uz*d;
+            double rn = sqrt(rx*rx + ry*ry + rz*rz);
+            if (rn > 0.2) pitchRate = (wx*rx + wy*ry + wz*rz) / rn;
+            else          pitchRate = wy;
         }
 
         // 速率级低通：先滤角速度，再积分，避免把陀螺仪高频噪声直接送进相机
