@@ -578,7 +578,7 @@ static void gl_didFinish(id self, SEL _cmd, id webView, id nav) {
     objc_setAssociatedObject(self, &g_panelDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     gl_log(@"[account] auto-guest (mode=%d)", (int)g_autoGuest);
-    [webView evaluateJavaScript:@"bridge.postMessage({id:0,action:'guest',values:{}});"
+    [webView evaluateJavaScript:@"bridge.postMessage({id:0,action:'guest',values:{}}); true;"
               completionHandler:^(id _Nullable r, NSError *_Nullable e) {
         gl_log(@"[account] guest injected err=%@", e ? e.localizedDescription : @"none");
     }];
@@ -664,7 +664,11 @@ static void gyrolook_init(void) {
         dispatch_source_set_timer(ac, dispatch_time(DISPATCH_TIME_NOW, 0),
                                   300ull * NSEC_PER_MSEC, 100ull * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(ac, ^{
-            if (NSClassFromString(@"BPAccountPanel")) { install_account_hooks(); dispatch_source_cancel(ac); return; }
+            BOOL accReady = (NSClassFromString(@"BPAccountPanel") != nil);
+            BOOL lcReady  = (NSClassFromString(@"MPLauncherViewController") != nil);
+            if (accReady) install_account_hooks();
+            if (lcReady)  install_launcher_hooks();
+            if (accReady && lcReady) { dispatch_source_cancel(ac); return; }
             if (++at > 40) dispatch_source_cancel(ac);
         });
         dispatch_resume(ac);
@@ -675,7 +679,6 @@ static void gyrolook_init(void) {
         load_config();
         install_hook();
         start_motion();
-        install_launcher_hooks();
 
         dispatch_source_t t2 = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                       dispatch_get_main_queue());
