@@ -87,10 +87,11 @@ static double g_fineStep = 0.0;   // 0 = 连续输出（不量化）         // 
 static double g_fineBufX = 0.0, g_fineBufY = 0.0;
 static double g_lastInputT = 0.0;
 static double g_precRef  = 0.15;
-static double g_biasY = 0.0, g_biasP = 0.0;   // 陀螺仪零偏(rad/s)
+static double g_bx = 0.0, g_by = 0.0, g_bz = 0.0;   // 设备三轴零偏(rad/s)
+static int    g_calAxis = 0;
 static volatile int g_calibrating = 0;
 static int    g_calN = 0;
-static double g_calSumY = 0.0, g_calSumP = 0.0;
+static double g_calSumX = 0.0, g_calSumY = 0.0, g_calSumZ = 0.0;
 #define GYRO_CAL_SAMPLES 240                  // 120Hz 下约 2 秒       // rad/s，低于这个速度开始放大（约 8.6°/s）
 static double g_smoothing = 1.0;   // 1.0 = 不做帧级平滑（避免叠加延迟）      // 0=不平滑 1=完全跟手
 static double g_maxPerFrame = 20.0;    // 单帧限幅，和游戏自身量级一致
@@ -112,7 +113,7 @@ static double g_probeT  = 0.0;
 #pragma mark - 采样（后台队列，主线程只读一个结果）
 
 static void gyro_start_calib(void) {
-    g_calN = 0; g_calSumY = 0.0; g_calSumP = 0.0; g_calibrating = 1;
+    g_calN = 0; g_calSumX = 0.0; g_calSumY = 0.0; g_calSumZ = 0.0; g_calibrating = 1;
     gl_log(@"[gyro] calibrating bias — keep the device still (2s)");
 }
 
@@ -140,31 +141,45 @@ static void start_motion(void) {
         g_lastT = now;
         if (first || dt <= 0.0 || dt > 0.25) { dt = 1.0 / 120.0; first = NO; }
 
-        // 用重力定"世界上方向"，再用它叉乘屏幕法线得到"屏幕右方向"，
-        // 两个轴天然正交，不会出现串轴（斜着跑）。
-        //   up    = -gravity 归一化
-        //   right = up × (0,0,1) 归一化   （屏幕法线就是设备 z 轴）
-        //   yaw   = 角速度 · up          （绕竖直轴 → 左右看）
-        //   pitch = 角速度 · right       （绕屏幕水平轴 → 上下看）
+        // ---- 设备三轴原始角速度 ----
+        double wx = m.rotationRate.x, wy = m.rotationRate.y, wz = m.rotationRate.z;
+
+        // 1) 零偏校准（在设备轴上做，换姿势也不会残留）
+        if (g_calibrating) {
+            g_calSumX += wx; g_calSumY += wy; g_calSumZ += wz; g_calN++;
+            if (g_calN >= GYRO_CAL_SAMPLES) {
+                double bx = g_calSumX / g_calN, by = g_calSumY / g_calN, bz = g_calSumZ / g_calN;
+                if (fabs(bx) < 0.3 && fabs(by) < 0.3 && fabs(bz) < 0.3) {
+                    g_bx = bx; g_by = by; g_bz = bz;
+                    gl_log(@"[gyro] bias X=%.5f Y=%.5f Z=%.5f rad/s", bx, by, bz);
+                } else {
+                    gl_log(@"[gyro] calibrate skipped (moved): %.3f %.3f %.3f", bx, by, bz);
+                }
+                g_calibrating = 0;
+            }
+        }
+        wx -= g_bx; wy -= g_by; wz -= g_bz;
+
+        // 2) 世界竖直轴
         double ux = -m.gravity.x, uy = -m.gravity.y, uz = -m.gravity.z;
         double un = sqrt(ux*ux + uy*uy + uz*uz);
-        double wx = m.rotationRate.x, wy = m.rotationRate.y, wz = m.rotationRate.z;
+        if (un < 0.15) { ux = 0; uy = 1; uz = 0; un = 1; }
+        ux /= un; uy /= un; uz /= un;
+
+        // 3) 屏幕右方向 = 设备 x 轴去掉竖直分量（不会像 up×z 那样在水平时退化翻转）
+        double rx = 1.0 - ux*ux, ry = -ux*uy, rz = -ux*uz;
+        double rn = sqrt(rx*rx + ry*ry + rz*rz);
+        if (rn < 0.2) {                      // 设备侧立时退化，改用设备 y 轴
+            rx = -uy*ux; ry = 1.0 - uy*uy; rz = -uy*uz;
+            rn = sqrt(rx*rx + ry*ry + rz*rz);
+        }
         double yawRate, pitchRate;
-        if (un > 0.15) {
-            ux /= un; uy /= un; uz /= un;
-            double rx = uy, ry = -ux;              // up × (0,0,1)
-            double rn = sqrt(rx*rx + ry*ry);
-            if (rn > 0.15) {
-                rx /= rn; ry /= rn;
-                yawRate   = -(wx*ux + wy*uy + wz*uz);   // 符号按实测翻正
-                pitchRate = wx*rx + wy*ry;
-            } else {                                // 平放桌上：退化，退回设备轴
-                yawRate   = wz;
-                pitchRate = wy;
-            }
+        if (rn > 0.05) {
+            rx /= rn; ry /= rn; rz /= rn;
+            yawRate   = -(wx*ux + wy*uy + wz*uz);
+            pitchRate =  (wx*rx + wy*ry + wz*rz);
         } else {
-            yawRate   = wz;
-            pitchRate = wy;
+            yawRate = -wz; pitchRate = wy;
         }
 
         // 速率级低通：先滤角速度，再积分，避免把陀螺仪高频噪声直接送进相机
@@ -448,7 +463,8 @@ static void load_config(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *p = cfg_path();
     if (![fm fileExistsAtPath:p]) {
-        NSString *def = @"# gyrolook: 改完这些数字，存盘，重启游戏生效\n"
+        NSString *def = @"config_version=3\n"
+                         "# gyrolook: 改完这些数字，存盘，重启游戏生效\n"
                          "# enabled       1=开 0=关\n"
                          "enabled=1\n"
                          "# sensitivity   越大转得越快（先试 80~150）\n"
@@ -489,6 +505,19 @@ static void load_config(void) {
         if (eq.location == NSNotFound) continue;
         kv[[line substringToIndex:eq.location]] = [line substringFromIndex:eq.location + 1];
     }
+    int ver = kv[@"config_version"] ? [kv[@"config_version"] intValue] : 0;
+    if (ver < 3) {
+        static int regenerating = 0;
+        if (!regenerating) {
+            regenerating = 1;
+            gl_log(@"[gyro] cfg v%d outdated -> regenerate defaults", ver);
+            [fm removeItemAtPath:p error:nil];
+            load_config();
+            regenerating = 0;
+        }
+        return;
+    }
+
     if (kv[@"enabled"])    g_on = ([kv[@"enabled"] intValue] != 0);
     if (kv[@"invert_x"])   g_invertX = ([kv[@"invert_x"] intValue] != 0);
     if (kv[@"invert_y"])   g_invertY = ([kv[@"invert_y"] intValue] != 0);
