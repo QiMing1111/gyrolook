@@ -81,9 +81,9 @@ static UIWindow *g_panelWin = nil;   // 浮层窗口（供 hook 直接隐藏）
 static UIView   *g_panelBox = nil;   // 面板本体
 static volatile int g_inVehicle = 0;   // 0=步行, 1=在载具里
 static int    g_vehicleMode = 0;       // 0=载具内不叠加 1=减半 2=照常
-static double g_deadzone = 0.006;      // 角速度门限(rad/s)，约 0.34°/s（零偏已在校准时扣除）
+static double g_deadzone = 0.004;      // 角速度门限(rad/s)，约 0.23°/s
 static double g_precGain = 1.0;        // 增益默认关闭（正是它导致了自转）
-static double g_fineStep = 0.25;         // 攒够这么多"视角单位"才发一步
+static double g_fineStep = 0.0;   // 0 = 连续输出（不量化）         // 攒够这么多"视角单位"才发一步
 static double g_fineBufX = 0.0, g_fineBufY = 0.0;
 static double g_lastInputT = 0.0;
 static double g_precRef  = 0.15;
@@ -92,7 +92,7 @@ static volatile int g_calibrating = 0;
 static int    g_calN = 0;
 static double g_calSumY = 0.0, g_calSumP = 0.0;
 #define GYRO_CAL_SAMPLES 240                  // 120Hz 下约 2 秒       // rad/s，低于这个速度开始放大（约 8.6°/s）
-static double g_smoothing = 0.5;      // 0=不平滑 1=完全跟手
+static double g_smoothing = 1.0;   // 1.0 = 不做帧级平滑（避免叠加延迟）      // 0=不平滑 1=完全跟手
 static double g_maxPerFrame = 20.0;    // 单帧限幅，和游戏自身量级一致
 static BOOL   g_invertX = NO;
 static double g_sAccX = 0, g_sAccY = 0; // 帧级平滑状态
@@ -321,6 +321,16 @@ static int hook_LookTake(float *x, float *y) {
 
     // 攒步：微小转动先累积，够一个最小步长才发出去。
     // 好处是静止时缓冲为 0，不会给相机任何"持续输入"，也就没有惯性自转。
+    if (g_fineStep <= 0.0) {
+        // 连续模式：不量化、不攒步，直接把本帧增量发出去（最接近触屏的手感）
+        float cx = (float)dx, cyy = (float)dy;
+        double LIM2 = g_maxPerFrame;
+        if (cx >  LIM2) cx =  (float)LIM2; if (cx < -LIM2) cx = -(float)LIM2;
+        if (cyy > LIM2) cyy = (float)LIM2; if (cyy < -LIM2) cyy = -(float)LIM2;
+        *x += cx; *y += cyy;
+        return 1;
+    }
+
     g_fineBufX += dx;
     g_fineBufY += dy;
     g_lastInputT = CFAbsoluteTimeGetCurrent();
@@ -447,7 +457,7 @@ static void load_config(void) {
                          "invert_x=0\n"
                          "invert_y=0\n"
                          "# fine_step      攒够多少个视角单位才发一步（0.3~1.0，越小越细腻）\n"
-                         "fine_step=0.25\n"
+                         "fine_step=0\n"
                          "# precision_gain 慢速(精准瞄准)增益：2~5，太大会让静止时容易漂\n"
                          "precision_gain=1.0\n"
                          "# precision_ref  开始增益的角速度(rad/s)，越小只有越慢才放大\n"
@@ -455,7 +465,7 @@ static void load_config(void) {
                          "# deadzone      角速度死区(rad/s)：0.02 默认；静止仍漂就加到 0.03~0.05\n"
                          "deadzone=0.006\n"
                          "# smoothing     0.2=很顺但有点拖, 0.6=跟手但可能抖\n"
-                         "smoothing=0.5\n"
+                         "smoothing=1.0\n"
                          "# fps_log       1=每 30 秒记录一次帧率统计\n"
                          "fps_log=1\n"
                          "# fps_drop      低于这个帧率算一次掉帧\n"
