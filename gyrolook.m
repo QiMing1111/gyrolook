@@ -76,14 +76,16 @@ static double g_pitch = 0.0;   // 累积：绕屏幕水平轴
 static double g_lastT = 0.0;
 
 static double g_lastFrameCall = 0;   // 最后一次 TouchLookTake 调用时间（判断是否在游戏里）
+static volatile int g_gameLaunched = 0;   // 点过"开始游戏"、还没回到启动器
 static UIWindow *g_panelWin = nil;   // 浮层窗口（供 hook 直接隐藏）
 static UIView   *g_panelBox = nil;   // 面板本体
 static volatile int g_inVehicle = 0;   // 0=步行, 1=在载具里
 static int    g_vehicleMode = 0;       // 0=载具内不叠加 1=减半 2=照常
-static double g_deadzone = 0.02;       // 角速度门限(rad/s)，约 1.1°/s
+static double g_deadzone = 0.006;      // 角速度门限(rad/s)，约 0.34°/s（零偏已在校准时扣除）
 static double g_precGain = 1.0;        // 增益默认关闭（正是它导致了自转）
-static double g_fineStep = 0.5;         // 攒够这么多"视角单位"才发一步
+static double g_fineStep = 0.25;         // 攒够这么多"视角单位"才发一步
 static double g_fineBufX = 0.0, g_fineBufY = 0.0;
+static double g_lastInputT = 0.0;
 static double g_precRef  = 0.15;
 static double g_biasY = 0.0, g_biasP = 0.0;   // 陀螺仪零偏(rad/s)
 static volatile int g_calibrating = 0;
@@ -321,6 +323,7 @@ static int hook_LookTake(float *x, float *y) {
     // 好处是静止时缓冲为 0，不会给相机任何"持续输入"，也就没有惯性自转。
     g_fineBufX += dx;
     g_fineBufY += dy;
+    g_lastInputT = CFAbsoluteTimeGetCurrent();
     double outX = 0.0, outY = 0.0;
     if (fabs(g_fineBufX) >= g_fineStep) {
         double n = (g_fineBufX > 0) ? floor(g_fineBufX / g_fineStep)
@@ -334,9 +337,16 @@ static int hook_LookTake(float *x, float *y) {
         outY = n * g_fineStep;
         g_fineBufY -= outY;
     }
-    if (outX == 0.0 && outY == 0.0) {          // 没攒够就不发；顺手衰减，防长期累积成漂移
-        g_fineBufX *= 0.9;
-        g_fineBufY *= 0.9;
+    if (outX == 0.0 && outY == 0.0) {
+        // 关键：只有"长时间没有输入"才衰减；有输入时绝不衰减，
+        // 否则慢速转动每帧加的量和衰减抵消，永远攒不够一步（这就是微调失效的原因）。
+        double now2 = CFAbsoluteTimeGetCurrent();
+        if (now2 - g_lastInputT > 0.4) {
+            g_fineBufX *= 0.85;
+            g_fineBufY *= 0.85;
+            if (fabs(g_fineBufX) < 1e-4) g_fineBufX = 0.0;
+            if (fabs(g_fineBufY) < 1e-4) g_fineBufY = 0.0;
+        }
         return ret;
     }
     float addX = (float)outX;
@@ -437,13 +447,13 @@ static void load_config(void) {
                          "invert_x=0\n"
                          "invert_y=0\n"
                          "# fine_step      攒够多少个视角单位才发一步（0.3~1.0，越小越细腻）\n"
-                         "fine_step=0.5\n"
+                         "fine_step=0.25\n"
                          "# precision_gain 慢速(精准瞄准)增益：2~5，太大会让静止时容易漂\n"
                          "precision_gain=1.0\n"
                          "# precision_ref  开始增益的角速度(rad/s)，越小只有越慢才放大\n"
                          "precision_ref=0.15\n"
                          "# deadzone      角速度死区(rad/s)：0.02 默认；静止仍漂就加到 0.03~0.05\n"
-                         "deadzone=0.02\n"
+                         "deadzone=0.006\n"
                          "# smoothing     0.2=很顺但有点拖, 0.6=跟手但可能抖\n"
                          "smoothing=0.5\n"
                          "# fps_log       1=每 30 秒记录一次帧率统计\n"
@@ -613,12 +623,14 @@ static void (*g_origLaunch)(id, SEL, id);
 static void (*g_origVDA)(id, SEL, BOOL);
 
 static void gl_launch(id self, SEL _cmd, id sender) {
+    g_gameLaunched = 1;
     if (g_panelWin) { g_panelWin.hidden = YES; if (g_panelBox) g_panelBox.hidden = YES; }   // 主线程
     gl_log(@"[panel] hidden (game launching)");
     if (g_origLaunch) g_origLaunch(self, _cmd, sender);
 }
 
 static void gl_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    g_gameLaunched = 0;
     if (g_origVDA) g_origVDA(self, _cmd, animated);
     if (g_panelWin) g_panelWin.hidden = NO;                                                // 回到启动器
     gl_log(@"[panel] shown (launcher appeared)");
@@ -1009,8 +1021,8 @@ static void panel_tick(void) {
     if (inGame && !g_panelWin.hidden) {          // 进游戏：整个浮层收起
         g_panelWin.hidden = YES;
         g_panelBox.hidden = YES;
-    } else if (!inGame && g_panelWin.hidden) {   // 回启动器：齿轮重新出现
-        g_panelWin.hidden = NO;
+    } else if (!inGame && !g_gameLaunched && g_panelWin.hidden) {
+        g_panelWin.hidden = NO;                  // 只有确认回到启动器才重新出现
     }
     if (g_lbFps) {
         g_lbFps.text = [NSString stringWithFormat:@"当前  %.0f fps   内存  %.0f MB",
