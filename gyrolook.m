@@ -80,9 +80,14 @@ static UIWindow *g_panelWin = nil;   // 浮层窗口（供 hook 直接隐藏）
 static UIView   *g_panelBox = nil;   // 面板本体
 static volatile int g_inVehicle = 0;   // 0=步行, 1=在载具里
 static int    g_vehicleMode = 0;       // 0=载具内不叠加 1=减半 2=照常
-static double g_deadzone = 0.006;      // 角速度死区(rad/s)，约 0.34°/s
+static double g_deadzone = 0.02;       // 角速度死区(rad/s)，约 1.1°/s（零偏已扣除后）
 static double g_precGain = 3.0;        // 慢速增益：微小转动放大倍数
-static double g_precRef  = 0.15;       // rad/s，低于这个速度开始放大（约 8.6°/s）
+static double g_precRef  = 0.15;
+static double g_biasY = 0.0, g_biasP = 0.0;   // 陀螺仪零偏(rad/s)
+static volatile int g_calibrating = 0;
+static int    g_calN = 0;
+static double g_calSumY = 0.0, g_calSumP = 0.0;
+#define GYRO_CAL_SAMPLES 240                  // 120Hz 下约 2 秒       // rad/s，低于这个速度开始放大（约 8.6°/s）
 static double g_smoothing = 0.5;      // 0=不平滑 1=完全跟手
 static double g_maxPerFrame = 20.0;    // 单帧限幅，和游戏自身量级一致
 static BOOL   g_invertX = NO;
@@ -102,6 +107,11 @@ static double g_probeT  = 0.0;
 
 #pragma mark - 采样（后台队列，主线程只读一个结果）
 
+static void gyro_start_calib(void) {
+    g_calN = 0; g_calSumY = 0.0; g_calSumP = 0.0; g_calibrating = 1;
+    gl_log(@"[gyro] calibrating bias — keep the device still (2s)");
+}
+
 static void start_motion(void) {
     CMMotionManager *probe = [CMMotionManager new];
     if (!probe.deviceMotionAvailable) {                   // 无传感器兜底
@@ -116,6 +126,7 @@ static void start_motion(void) {
     g_motion.deviceMotionUpdateInterval = 1.0 / 120.0;    // 120 Hz 采样
 
     __block BOOL first = YES;
+    gyro_start_calib();
     [g_motion startDeviceMotionUpdatesUsingReferenceFrame:CMAttitudeReferenceFrameXArbitraryZVertical
                                                   toQueue:g_queue
                                   withHandler:^(CMDeviceMotion *m, NSError *err) {
@@ -156,7 +167,27 @@ static void start_motion(void) {
         g_fYaw   += g_fRate * (yawRate   - g_fYaw);
         g_fPitch += g_fRate * (pitchRate - g_fPitch);
 
-        // 死区作用在"角速度"上：慢慢转也要能动，只是滤掉静止时的漂移
+        // 1) 零偏校准：静止采样取平均
+        if (g_calibrating) {
+            g_calSumY += g_fYaw; g_calSumP += g_fPitch; g_calN++;
+            if (g_calN >= GYRO_CAL_SAMPLES) {
+                double by = g_calSumY / g_calN, bp = g_calSumP / g_calN;
+                if (fabs(by) < 0.25 && fabs(bp) < 0.25) {
+                    g_biasY = by; g_biasP = bp;
+                    gl_log(@"[gyro] bias yaw=%.5f pitch=%.5f rad/s", by, bp);
+                } else {
+                    gl_log(@"[gyro] calibrate skipped (moved): %.3f %.3f", by, bp);
+                }
+                g_calibrating = 0;
+            }
+            g_fYaw = 0.0; g_fPitch = 0.0;      // 校准期间不输出
+        }
+
+        // 2) 减掉零偏
+        g_fYaw   -= g_biasY;
+        g_fPitch -= g_biasP;
+
+        // 3) 死区（此时才是"真的没动"）
         if (fabs(g_fYaw)   < g_deadzone) g_fYaw   = 0.0;
         if (fabs(g_fPitch) < g_deadzone) g_fPitch = 0.0;
 
@@ -378,8 +409,8 @@ static void load_config(void) {
                          "precision_gain=3.0\n"
                          "# precision_ref  开始增益的角速度(rad/s)，越小只有越慢才放大\n"
                          "precision_ref=0.15\n"
-                         "# deadzone      角速度死区(rad/s)：0.006 默认；静止漂移就加到 0.02~0.05\n"
-                         "deadzone=0.006\n"
+                         "# deadzone      角速度死区(rad/s)：0.02 默认；静止仍漂就加到 0.03~0.05\n"
+                         "deadzone=0.02\n"
                          "# smoothing     0.2=很顺但有点拖, 0.6=跟手但可能抖\n"
                          "smoothing=0.5\n"
                          "# fps_log       1=每 30 秒记录一次帧率统计\n"
@@ -901,7 +932,17 @@ static void panel_build(UIWindowScene *scene) {
     g_lbFps.text = @"—";
     [g_panelBox addSubview:g_lbFps];
 
-    UILabel *by = gl_label(CGRectMake(20, y + 24, w - 40, 18), 11,
+    UIButton *cal = [UIButton buttonWithType:UIButtonTypeSystem];
+    cal.frame = CGRectMake(20, y + 22, 150, 26);
+    [cal setTitle:@"重新校准（静止2秒）" forState:UIControlStateNormal];
+    cal.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    cal.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    cal.tintColor = [UIColor colorWithRed:0.35 green:0.62 blue:1.0 alpha:1.0];
+    [cal addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { gyro_start_calib(); }]
+         forControlEvents:UIControlEventTouchUpInside];
+    [g_panelBox addSubview:cal];
+
+    UILabel *by = gl_label(CGRectMake(20, y + 50, w - 40, 18), 11,
                            [UIColor colorWithWhite:0.45 alpha:1]);
     by.text = @"QiMing × DSH   ·   Gyro Look";
     [g_panelBox addSubview:by];
