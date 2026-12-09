@@ -75,6 +75,7 @@ static double g_yaw   = 0.0;   // 累积：绕世界竖直轴
 static double g_pitch = 0.0;   // 累积：绕屏幕水平轴
 static double g_lastT = 0.0;
 
+static volatile int g_orient = 0;      // UIInterfaceOrientation：1竖 2倒竖 3左横 4右横
 static double g_lastFrameCall = 0;   // 最后一次 TouchLookTake 调用时间（判断是否在游戏里）
 static volatile int g_gameLaunched = 0;   // 点过"开始游戏"、还没回到启动器
 static UIWindow *g_panelWin = nil;   // 浮层窗口（供 hook 直接隐藏）
@@ -166,22 +167,29 @@ static void start_motion(void) {
         if (un < 0.15) { ux = 0; uy = 1; uz = 0; un = 1; }
         ux /= un; uy /= un; uz /= un;
 
-        // 3) 屏幕右方向 = up × 设备z轴（v30 的基，手感已验证）
-        //    平板接近水平时这个叉乘会退化甚至翻号，用"与上一帧同向"来保证连续。
-        static double prX = 1.0, prY = 0.0, prZ = 0.0;
-        double cx = uy, cy2 = -ux, cz = 0.0;      // up × (0,0,1)
-        double cn = sqrt(cx*cx + cy2*cy2);
+        // 3) 屏幕右方向：由界面方向决定用设备哪根轴，再投影到水平面
+        //    UIInterfaceOrientation: 1=竖 2=倒竖 3=左横(Home右) 4=右横(Home左)
+        double ax = 1.0, ay = 0.0;
+        switch (g_orient) {
+            case 1: ax =  1.0; ay =  0.0; break;   // 竖屏：右 = +x
+            case 2: ax = -1.0; ay =  0.0; break;   // 倒竖：右 = -x
+            case 3: ax =  0.0; ay = -1.0; break;   // 左横：右 = -y
+            case 4: ax =  0.0; ay =  1.0; break;   // 右横：右 = +y
+            default: ax = 1.0; ay = 0.0; break;
+        }
+        double rx = ax - ux * (ux*ax + uy*ay);
+        double ry = ay - uy * (ux*ax + uy*ay);
+        double rz =    - uz * (ux*ax + uy*ay);
+        double rn = sqrt(rx*rx + ry*ry + rz*rz);
+
         double yawRate, pitchRate;
-        if (cn > 0.15) {
-            cx /= cn; cy2 /= cn;
-            if (cx*prX + cy2*prY < 0.0) { cx = -cx; cy2 = -cy2; }   // 保持与上一帧同向，防翻号
-            prX = cx; prY = cy2; prZ = 0.0;
-            yawRate   = -(wx*ux + wy*uy + wz*uz);
-            pitchRate =  (wx*cx + wy*cy2);
+        yawRate = -(wx*ux + wy*uy + wz*uz);
+        if (rn > 0.2) {
+            rx /= rn; ry /= rn; rz /= rn;
+            pitchRate = wx*rx + wy*ry + wz*rz;
         } else {
-            // 设备几乎水平：右方向不可靠，沿用上一帧的轴
-            yawRate   = -(wx*ux + wy*uy + wz*uz);
-            pitchRate =  (wx*prX + wy*prY + wz*prZ);
+            // 该轴几乎竖直（平板侧立）：退回设备 z 轴投影，避免除零
+            pitchRate = wz;
         }
 
         // 速率级低通：先滤角速度，再积分，避免把陀螺仪高频噪声直接送进相机
@@ -1034,6 +1042,18 @@ static void panel_build(UIWindowScene *scene) {
            g_gear.frame.origin.x, g_gear.frame.origin.y, scr.size.width, scr.size.height);
 }
 
+static void gl_update_orientation(void) {
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if ([sc isKindOfClass:[UIWindowScene class]]) {
+                UIInterfaceOrientation o = ((UIWindowScene *)sc).interfaceOrientation;
+                if (o != 0) { g_orient = (int)o; return; }
+            }
+        }
+    }
+    g_orient = (int)[UIApplication sharedApplication].statusBarOrientation;
+}
+
 static void panel_tick(void) {
     if (!g_panelWin) return;
     panel_layout();
@@ -1101,7 +1121,7 @@ static void gyrolook_init(void) {
         if (t2) {
             dispatch_source_set_timer(t2, dispatch_time(DISPATCH_TIME_NOW, 0),
                                       1000ull * NSEC_PER_MSEC, 200ull * NSEC_PER_MSEC);
-            dispatch_source_set_event_handler(t2, ^{ ui_sync_values(); ui_tick(); panel_tick(); });
+            dispatch_source_set_event_handler(t2, ^{ gl_update_orientation(); ui_sync_values(); ui_tick(); panel_tick(); });
             dispatch_resume(t2);
         }
 
