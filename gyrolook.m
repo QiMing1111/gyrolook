@@ -102,7 +102,7 @@ static void load_config(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *p = cfg_path();
     if (![fm fileExistsAtPath:p]) {
-        NSString *def = @"config_version=5\n"
+        NSString *def = @"config_version=6\n"
                          "enabled=1\n"
                          "sensitivity=100\n"
                          "invert_x=0\n"
@@ -127,7 +127,7 @@ static void load_config(void) {
         kv[[line substringToIndex:eq.location]] = [line substringFromIndex:eq.location + 1];
     }
     int ver = kv[@"config_version"] ? [kv[@"config_version"] intValue] : 0;
-    if (ver < 4) {
+    if (ver < 6) {
         gl_log(@"[gyro] cfg v%d outdated -> regenerate", ver);
         [fm removeItemAtPath:p error:nil];
         load_config();
@@ -140,6 +140,8 @@ static void load_config(void) {
             int v = [part intValue];
             if (v > 0 && g_vehCount < 16) g_vehSet[g_vehCount++] = v;
         }
+    } else {
+        g_vehCount = 3; g_vehSet[0] = 2; g_vehSet[1] = 4; g_vehSet[2] = 5;   // 兜底默认
     }
     if (kv[@"vehicle_ctx"]) g_vehSet[g_vehCount++] = [kv[@"vehicle_ctx"] intValue];   // 兼容旧键
     if (kv[@"vehicle_gyro"])   g_vehicleOn = ([kv[@"vehicle_gyro"] intValue] != 0);
@@ -154,8 +156,11 @@ static void load_config(void) {
     if (fl > 0.05 && fl <= 1)  g_fRate = fl;
     double mx = kv[@"max_per_frame"] ? [kv[@"max_per_frame"] doubleValue] : -1;
     if (mx > 0 && mx <= 200)   g_maxPerFrame = mx;
-    gl_log(@"[gyro] cfg: on=%d sens=%.1f invX=%d invY=%d dz=%.4f flt=%.2f max=%.1f",
-           (int)g_on, g_sens, (int)g_invertX, (int)g_invertY, g_deadzone, g_fRate, g_maxPerFrame);
+    NSMutableString *vs = [NSMutableString string];
+    for (int i = 0; i < g_vehCount; i++) [vs appendFormat:@"%d%s", g_vehSet[i], i+1<g_vehCount ? "," : ""];
+    gl_log(@"[gyro] cfg: on=%d sens=%.1f invX=%d invY=%d dz=%.4f flt=%.2f max=%.1f vehOn=%d vehCtx=[%@]",
+           (int)g_on, g_sens, (int)g_invertX, (int)g_invertY, g_deadzone, g_fRate, g_maxPerFrame,
+           (int)g_vehicleOn, vs);
 }
 
 // ---------------- 零偏校准 ----------------
