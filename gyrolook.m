@@ -31,8 +31,14 @@ static volatile int g_manualOpen = 0;
 static __weak id  g_launcherVC = nil;
 static char g_panelDoneKey;
 static volatile int g_vehicleOn = 1;      // 载具内是否启用陀螺仪（面板开关）
-static volatile int g_vehicleCtx = -1;    // 载具对应的 touch context 值（cfg 里填）
+static int g_vehSet[16];                       // 视为"载具"的上下文集合
+static int g_vehCount = 0;
 static volatile int g_lastCtx = -1;
+
+static int gl_is_vehicle_ctx(int ctx) {
+    for (int i = 0; i < g_vehCount; i++) if (g_vehSet[i] == ctx) return 1;
+    return 0;
+}
 static double g_lastFrameCall = 0;
 static volatile int g_gameLaunched = 0;
 
@@ -105,7 +111,7 @@ static void load_config(void) {
                          "filter=0.55\n"
                          "max_per_frame=20\n"
                          "auto_guest=2\n"
-                         "vehicle_ctx=-1\n"
+                         "vehicle_ctxs=2,4,5\n"
                          "vehicle_gyro=1\n"
                          "fps_log=1\n"
                          "fps_drop=45\n";
@@ -128,7 +134,14 @@ static void load_config(void) {
         return;
     }
     if (kv[@"auto_guest"])     g_autoGuest = ([kv[@"auto_guest"] intValue]);
-    if (kv[@"vehicle_ctx"])    g_vehicleCtx = ([kv[@"vehicle_ctx"] intValue]);
+    if (kv[@"vehicle_ctxs"]) {
+        g_vehCount = 0;
+        for (NSString *part in [kv[@"vehicle_ctxs"] componentsSeparatedByString:@","]) {
+            int v = [part intValue];
+            if (v > 0 && g_vehCount < 16) g_vehSet[g_vehCount++] = v;
+        }
+    }
+    if (kv[@"vehicle_ctx"]) g_vehSet[g_vehCount++] = [kv[@"vehicle_ctx"] intValue];   // 兼容旧键
     if (kv[@"vehicle_gyro"])   g_vehicleOn = ([kv[@"vehicle_gyro"] intValue] != 0);
     if (kv[@"enabled"])        g_on = ([kv[@"enabled"] intValue] != 0);
     if (kv[@"invert_x"])       g_invertX = ([kv[@"invert_x"] intValue] != 0);
@@ -265,7 +278,7 @@ static void hook_SetTouchContext(int ctx) {
     if (shown < 3 || ctx != g_lastCtx) {
         shown++;
         gl_log(@"[ctx] touch context = %d%s", ctx,
-               (g_vehicleCtx >= 0 && ctx == g_vehicleCtx) ? "  (=vehicle)" : "");
+               gl_is_vehicle_ctx(ctx) ? "  (=vehicle)" : "");
     }
     g_lastCtx = ctx;
 }
@@ -278,7 +291,7 @@ static void gl_setCtx(id self, SEL _cmd, int ctx) {
     if (shown2 < 3 || ctx != g_lastCtx) {
         shown2++;
         gl_log(@"[ctx] TCOverlay setContext = %d%s", ctx,
-               (g_vehicleCtx >= 0 && ctx == g_vehicleCtx) ? "  (=vehicle)" : "");
+               gl_is_vehicle_ctx(ctx) ? "  (=vehicle)" : "");
     }
     g_lastCtx = ctx;
 }
@@ -290,7 +303,7 @@ static int hook_LookTake(float *x, float *y) {
     if (!g_orig || (void *)g_orig == (void *)hook_LookTake) return 0;
     int ret = g_orig(x, y);
     if (!g_on || !x || !y) return ret;
-    if (!g_vehicleOn && g_vehicleCtx >= 0 && g_lastCtx == g_vehicleCtx) return ret;   // 载具内关闭
+    if (!g_vehicleOn && gl_is_vehicle_ctx(g_lastCtx)) return ret;   // 载具内关闭
 
     double cy, cp;
     os_unfair_lock_lock(&g_lock);
