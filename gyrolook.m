@@ -30,6 +30,9 @@ static volatile int g_autoGuest = 2;    // 0关 1仅无token 2全部自动跳过
 static volatile int g_manualOpen = 0;
 static __weak id  g_launcherVC = nil;
 static char g_panelDoneKey;
+static volatile int g_vehicleOn = 1;      // 载具内是否启用陀螺仪（面板开关）
+static volatile int g_vehicleCtx = -1;    // 载具对应的 touch context 值（cfg 里填）
+static volatile int g_lastCtx = -1;
 static double g_lastFrameCall = 0;
 static volatile int g_gameLaunched = 0;
 
@@ -102,6 +105,8 @@ static void load_config(void) {
                          "filter=0.55\n"
                          "max_per_frame=20\n"
                          "auto_guest=2\n"
+                         "vehicle_ctx=-1\n"
+                         "vehicle_gyro=1\n"
                          "fps_log=1\n"
                          "fps_drop=45\n";
         [def writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -123,6 +128,8 @@ static void load_config(void) {
         return;
     }
     if (kv[@"auto_guest"])     g_autoGuest = ([kv[@"auto_guest"] intValue]);
+    if (kv[@"vehicle_ctx"])    g_vehicleCtx = ([kv[@"vehicle_ctx"] intValue]);
+    if (kv[@"vehicle_gyro"])   g_vehicleOn = ([kv[@"vehicle_gyro"] intValue] != 0);
     if (kv[@"enabled"])        g_on = ([kv[@"enabled"] intValue] != 0);
     if (kv[@"invert_x"])       g_invertX = ([kv[@"invert_x"] intValue] != 0);
     if (kv[@"invert_y"])       g_invertY = ([kv[@"invert_y"] intValue] != 0);
@@ -247,6 +254,20 @@ static void fps_tick(void) {
     }
 }
 
+
+// ---------------- 触摸上下文：判断载具 ----------------
+typedef void (*CtxFn)(int);
+static CtxFn g_origCtx = NULL;
+
+static void hook_SetTouchContext(int ctx) {
+    if (g_origCtx) g_origCtx(ctx);
+    if (ctx != g_lastCtx) {
+        g_lastCtx = ctx;
+        gl_log(@"[ctx] touch context = %d%s", ctx,
+               (g_vehicleCtx >= 0 && ctx == g_vehicleCtx) ? "  (=vehicle)" : "");
+    }
+}
+
 // ---------------- 视角取走（hook） ----------------
 static int hook_LookTake(float *x, float *y) {
     g_lastFrameCall = CFAbsoluteTimeGetCurrent();
@@ -254,6 +275,7 @@ static int hook_LookTake(float *x, float *y) {
     if (!g_orig || (void *)g_orig == (void *)hook_LookTake) return 0;
     int ret = g_orig(x, y);
     if (!g_on || !x || !y) return ret;
+    if (!g_vehicleOn && g_vehicleCtx >= 0 && g_lastCtx == g_vehicleCtx) return ret;   // 载具内关闭
 
     double cy, cp;
     os_unfair_lock_lock(&g_lock);
@@ -311,6 +333,16 @@ static void install_hook(void) {
     const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
     size_t total = rebind_in_image(mh, _dyld_get_image_vmaddr_slide(0), target, (void *)hook_LookTake);
     gl_log(@"[gyro] target=%p hook=%p rebound=%zu", target, (void *)hook_LookTake, total);
+
+    void *ctxTarget = dlsym(RTLD_DEFAULT, "compat_SetTouchContext");
+    if (ctxTarget && ctxTarget != (void *)hook_SetTouchContext) {
+        g_origCtx = (CtxFn)ctxTarget;
+        const struct mach_header_64 *mh2 = (const struct mach_header_64 *)_dyld_get_image_header(0);
+        size_t n2 = rebind_in_image(mh2, _dyld_get_image_vmaddr_slide(0), ctxTarget, (void *)hook_SetTouchContext);
+        gl_log(@"[ctx] hook installed rebound=%zu", n2);
+    } else {
+        gl_log(@"[ctx] compat_SetTouchContext not found");
+    }
 }
 
 // ---------------- 浮层面板 ----------------
@@ -318,7 +350,7 @@ static void gl_manual_account(void);   // 前置声明：面板按钮要用
 static UIWindow *g_panelWin = nil;
 static UIView   *g_panelBox = nil;
 static UIButton *g_gear = nil;
-static UISwitch *g_swEnable = nil, *g_swInvX = nil, *g_swInvY = nil;
+static UISwitch *g_swEnable = nil, *g_swInvX = nil, *g_swInvY = nil, *g_swVeh = nil;
 static UISlider *g_slSens = nil;
 static UILabel  *g_lbSens = nil, *g_lbFps = nil;
 static BOOL      g_panelBuilt = NO;
@@ -337,12 +369,14 @@ static void panel_apply(void) {
     g_on      = g_swEnable.isOn;
     g_invertX = g_swInvX.isOn;
     g_invertY = g_swInvY.isOn;
+    g_vehicleOn = g_swVeh.isOn;
     g_sens    = g_slSens.value;
     g_lbSens.text = [NSString stringWithFormat:@"灵敏度   %.0f", g_sens];
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setBool:g_on      forKey:@"gyroLookEnabled"];
     [d setBool:g_invertX forKey:@"gyroLookInvertX"];
     [d setBool:g_invertY forKey:@"gyroLookInvertY"];
+    [d setBool:g_vehicleOn forKey:@"gyroLookVehicle"];
     [d setDouble:g_sens  forKey:@"gyroLookSensitivity"];
 }
 
@@ -354,6 +388,7 @@ static void panel_toggle(void) {
         g_swEnable.on = g_on;
         g_swInvX.on   = g_invertX;
         g_swInvY.on   = g_invertY;
+        g_swVeh.on    = g_vehicleOn;
         g_slSens.value = (float)g_sens;
         g_lbSens.text = [NSString stringWithFormat:@"灵敏度   %.0f", g_sens];
     }
@@ -414,7 +449,7 @@ static void panel_layout(void) {
         }
     }
     if (g_panelBox) {
-        CGFloat w = 340, h = 360;
+        CGFloat w = 340, h = 400;
         g_panelBox.frame = CGRectMake((b.size.width - w) / 2, (b.size.height - h) / 2, w, h);
     }
 }
@@ -494,6 +529,13 @@ static void panel_build(UIWindowScene *scene) {
     [g_swInvY addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { panel_apply(); }]
        forControlEvents:UIControlEventValueChanged];
     [g_panelBox addSubview:l3]; [g_panelBox addSubview:g_swInvY];
+    y += 40;
+
+    UILabel *l4 = gl_label(CGRectMake(20, y + 4, 140, 24), 15, dim); l4.text = @"载具内陀螺仪";
+    g_swVeh = [[UISwitch alloc] initWithFrame:CGRectMake(w - 71, y, 51, 31)];
+    [g_swVeh addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { panel_apply(); }]
+       forControlEvents:UIControlEventValueChanged];
+    [g_panelBox addSubview:l4]; [g_panelBox addSubview:g_swVeh];
     y += 40;
 
     UIButton *acct = [UIButton buttonWithType:UIButtonTypeSystem];
