@@ -261,11 +261,26 @@ static CtxFn g_origCtx = NULL;
 
 static void hook_SetTouchContext(int ctx) {
     if (g_origCtx) g_origCtx(ctx);
-    if (ctx != g_lastCtx) {
-        g_lastCtx = ctx;
+    static int shown = 0;
+    if (shown < 3 || ctx != g_lastCtx) {
+        shown++;
         gl_log(@"[ctx] touch context = %d%s", ctx,
                (g_vehicleCtx >= 0 && ctx == g_vehicleCtx) ? "  (=vehicle)" : "");
     }
+    g_lastCtx = ctx;
+}
+
+// ObjC 层双保险：-[TCOverlay setContext:]
+static void (*g_origSetCtx)(id, SEL, int);
+static void gl_setCtx(id self, SEL _cmd, int ctx) {
+    if (g_origSetCtx) g_origSetCtx(self, _cmd, ctx);
+    static int shown2 = 0;
+    if (shown2 < 3 || ctx != g_lastCtx) {
+        shown2++;
+        gl_log(@"[ctx] TCOverlay setContext = %d%s", ctx,
+               (g_vehicleCtx >= 0 && ctx == g_vehicleCtx) ? "  (=vehicle)" : "");
+    }
+    g_lastCtx = ctx;
 }
 
 // ---------------- 视角取走（hook） ----------------
@@ -666,6 +681,14 @@ static void gl_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (g_panelWin) g_panelWin.hidden = NO;
 }
 
+static void install_overlay_hooks(void) {
+    Class oc = NSClassFromString(@"TCOverlay");
+    if (!oc) { return; }
+    Method ms = class_getInstanceMethod(oc, @selector(setContext:));
+    if (ms) g_origSetCtx = (void (*)(id, SEL, int))method_setImplementation(ms, (IMP)gl_setCtx);
+    gl_log(@"[ctx] overlay hook: setContext=%d", ms != NULL);
+}
+
 static void install_launcher_hooks(void) {
     Class c = NSClassFromString(@"MPLauncherViewController");
     if (!c) { gl_log(@"[ui] MPLauncherViewController not found"); return; }
@@ -710,6 +733,8 @@ static void gyrolook_init(void) {
             BOOL lcReady  = (NSClassFromString(@"MPLauncherViewController") != nil);
             if (accReady) install_account_hooks();
             if (lcReady)  install_launcher_hooks();
+            if (NSClassFromString(@"TCOverlay")) { install_overlay_hooks(); }
+            if (accReady && lcReady) { dispatch_source_cancel(ac); return; }
             if (accReady && lcReady) { dispatch_source_cancel(ac); return; }
             if (++at > 40) dispatch_source_cancel(ac);
         });
