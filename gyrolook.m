@@ -225,12 +225,12 @@ static void start_motion(void) {
         if (un < 0.15) { ux=0; uy=1; uz=0; un=1; }
         ux/=un; uy/=un; uz/=un;
 
-        double yawAng = axx*ux + ayy*uy + azz*uz;          // 绕竖直轴的帧内角度
+        double yawAng = (axx*ux + ayy*uy + azz*uz) * ang;   // 绕竖直轴的帧内角度（轴×角）
         double cx = uy, cy2 = -ux;                          // 屏幕水平轴 = up × 法线
         double cn = sqrt(cx*cx + cy2*cy2);
         double pitchAng;
-        if (cn > 0.15) { cx/=cn; cy2/=cn; holdRX=cx; holdRY=cy2; pitchAng = axx*cx + ayy*cy2; }
-        else           { pitchAng = axx*holdRX + ayy*holdRY; }
+        if (cn > 0.15) { cx/=cn; cy2/=cn; holdRX=cx; holdRY=cy2; pitchAng = (axx*cx + ayy*cy2) * ang; }
+        else           { pitchAng = (axx*holdRX + ayy*holdRY) * ang; }
 
         // 3) 折算速率 → 低通 → 死区（只滤静止抖动，无偏可漂） → 积分
         double yawRate   = dt>1e-4 ? yawAng/dt   : 0.0;
