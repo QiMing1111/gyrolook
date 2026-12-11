@@ -23,7 +23,6 @@
 #import <time.h>
 #import <dispatch/dispatch.h>
 
-#define GYRO_CAL_SAMPLES 240          // 120Hz 下约 2 秒
 
 // ---------------- 全局状态 ----------------
 static volatile int g_autoGuest = 2;    // 0关 1仅无token 2全部自动跳过
@@ -57,10 +56,6 @@ static double g_fRate   = 0.55;                // 速率低通
 static double g_fYaw = 0, g_fPitch = 0;
 static double g_maxPerFrame = 20.0;
 
-static double g_bx = 0, g_by = 0, g_bz = 0;    // 设备三轴零偏
-static volatile int g_calibrating = 0;
-static int    g_calN = 0;
-static double g_calSumX = 0, g_calSumY = 0, g_calSumZ = 0;
 
 static CMMotionManager  *g_motion = nil;
 static NSOperationQueue *g_queue = nil;
@@ -105,12 +100,12 @@ static void load_config(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *p = cfg_path();
     if (![fm fileExistsAtPath:p]) {
-        NSString *def = @"config_version=9\n"
+        NSString *def = @"config_version=10\n"
                          "enabled=1\n"
                          "sensitivity=100\n"
                          "invert_x=0\n"
                          "invert_y=0\n"
-                         "deadzone=0.006\n"
+                         "deadzone=0.004\n"
                          "filter=0.55\n"
                          "max_per_frame=20\n"
                          "auto_guest=2\n"
@@ -131,7 +126,7 @@ static void load_config(void) {
         kv[[line substringToIndex:eq.location]] = [line substringFromIndex:eq.location + 1];
     }
     int ver = kv[@"config_version"] ? [kv[@"config_version"] intValue] : 0;
-    if (ver < 9) {
+    if (ver < 10) {
         gl_log(@"[gyro] cfg v%d outdated -> regenerate", ver);
         [fm removeItemAtPath:p error:nil];
         load_config();
@@ -177,21 +172,24 @@ static void load_config(void) {
            (int)g_vehicleOn, vs);
 }
 
-// ---------------- 零偏校准 ----------------
-static void gyro_start_calib(void) {
-    g_calN = 0; g_calSumX = 0; g_calSumY = 0; g_calSumZ = 0; g_calibrating = 1;
-    gl_log(@"[gyro] calibrating — keep the device still (2s)");
+// ---------------- 运动采样 ----------------
+// v43 姿态增量法：
+//   每帧从绝对姿态四元数算出"这一帧转了多少"（dq = conj(prev) ⊗ now）。
+//   绝对测量 → 静止时增量恒等 → 数学上不存在漂移，无需任何校准/零偏跟踪。
+static void gl_qmul(double aw,double ax,double ay,double az,
+                    double bw,double bx,double by,double bz,
+                    double *ow,double *ox,double *oy,double *oz) {
+    *ow = aw*bw - ax*bx - ay*by - az*bz;
+    *ox = aw*bx + ax*bw + ay*bz - az*by;
+    *oy = aw*by - ax*bz + ay*bw + az*bx;
+    *oz = aw*bz + ax*by - ay*bx + az*bw;
 }
 
-// ---------------- 运动采样 ----------------
 static void start_motion(void) {
     g_queue = [NSOperationQueue new];
     g_queue.maxConcurrentOperationCount = 1;
     g_motion = [CMMotionManager new];
     g_motion.deviceMotionUpdateInterval = 1.0 / 120.0;
-    gyro_start_calib();
-
-    static double holdRX = 1.0, holdRY = 0.0;   // 退化时沿用的"屏幕右轴"
 
     [g_motion startDeviceMotionUpdatesUsingReferenceFrame:CMAttitudeReferenceFrameXArbitraryZVertical
                                                   toQueue:g_queue
@@ -202,87 +200,41 @@ static void start_motion(void) {
         g_lastT = now;
         if (dt <= 0.0 || dt > 0.25) dt = 1.0 / 120.0;
 
-        double wx = m.rotationRate.x, wy = m.rotationRate.y, wz = m.rotationRate.z;
+        // 1) 姿态增量：这一帧转了多少（设备系）
+        static double pqw=1,pqx=0,pqy=0,pqz=0;
+        static int hasQ=0;
+        static double holdRX=1.0, holdRY=0.0;   // 屏幕水平轴退化时沿用
 
-        // 1) 零偏校准（设备三轴）
-        if (g_calibrating) {
-            g_calSumX += wx; g_calSumY += wy; g_calSumZ += wz; g_calN++;
-            if (g_calN >= GYRO_CAL_SAMPLES) {
-                double bx = g_calSumX/g_calN, by = g_calSumY/g_calN, bz = g_calSumZ/g_calN;
-                if (fabs(bx)<0.05 && fabs(by)<0.05 && fabs(bz)<0.05) {
-                    g_bx=bx; g_by=by; g_bz=bz;
-                    gl_log(@"[gyro] bias X=%.5f Y=%.5f Z=%.5f", bx, by, bz);
-                } else {
-                    gl_log(@"[gyro] calib skipped (moved)");
-                }
-                g_calibrating = 0;
-            }
-            os_unfair_lock_lock(&g_lock);
-            g_yaw = 0; g_pitch = 0;
-            os_unfair_lock_unlock(&g_lock);
-            return;
-        }
-        wx -= g_bx; wy -= g_by; wz -= g_bz;
+        double qw=m.attitude.quaternion.w, qx=m.attitude.quaternion.x;
+        double qy=m.attitude.quaternion.y, qz=m.attitude.quaternion.z;
+        if (!hasQ) { pqw=qw; pqx=qx; pqy=qy; pqz=qz; hasQ=1; return; }
 
-        // 零偏自适应（两段式）：
-        //  A. 启动器/加载期：静止窗口采样——2秒内抖动方差足够小才设零偏，手抖时段直接忽略
-        //  B. 游戏内：缓慢校正温漂(τ≈4s)，只在"很静止 + 2秒没瞄准"时进行
-        double rx0 = m.rotationRate.x, ry0 = m.rotationRate.y, rz0 = m.rotationRate.z;
-        BOOL noFrame = (g_lastFrameCall == 0.0 || now - g_lastFrameCall > 2.0);
-        if (noFrame) {
-            static double sSumX=0,sSumY=0,sSumZ=0,sSqX=0,sSqY=0,sSqZ=0;
-            static int sN=0;
-            if (fabs(rx0)<0.06 && fabs(ry0)<0.06 && fabs(rz0)<0.06) {
-                sSumX+=rx0; sSumY+=ry0; sSumZ+=rz0;
-                sSqX+=rx0*rx0; sSqY+=ry0*ry0; sSqZ+=rz0*rz0;
-                sN++;
-                if (sN >= 240) {   // 约2秒
-                    double mx=sSumX/sN, my=sSumY/sN, mz=sSumZ/sN;
-                    double vx=sSqX/sN-mx*mx, vy=sSqY/sN-my*my, vz=sSqZ/sN-mz*mz;
-                    if (vx<0.0001 && vy<0.0001 && vz<0.0001) {   // std<0.01 rad/s：真静止
-                        g_bx=mx; g_by=my; g_bz=mz;
-                        gl_log(@"[gyro] snap bias X=%.5f Y=%.5f Z=%.5f (still)", mx,my,mz);
-                    }
-                    sSumX=sSumY=sSumZ=sSqX=sSqY=sSqZ=0; sN=0;
-                }
-            } else {
-                sSumX=sSumY=sSumZ=sSqX=sSqY=sSqZ=0; sN=0;
-            }
-        } else {
-            BOOL veryStill = (fabs(rx0)<0.02 && fabs(ry0)<0.02 && fabs(rz0)<0.02);
-            static double sT2=0; static int sN2=0;
-            if (veryStill && (now - g_lastLookT > 2.0)) {
-                if (sN2==0) sT2=now;
-                sN2++;
-                if (now-sT2 >= 1.0) {
-                    g_bx += 0.002*(rx0-g_bx);
-                    g_by += 0.002*(ry0-g_by);
-                    g_bz += 0.002*(rz0-g_bz);
-                }
-            } else {
-                sN2=0;
-            }
-            static double logT=0;
-            if (now-logT >= 30.0) { logT=now;
-                gl_log(@"[gyro] bias now X=%.5f Y=%.5f Z=%.5f (in-game)", g_bx,g_by,g_bz);
-            }
-        }
+        double dw,dx,dy,dz;
+        gl_qmul(pqw,-pqx,-pqy,-pqz, qw,qx,qy,qz, &dw,&dx,&dy,&dz);   // dq = conj(prev) ⊗ now
+        if (dw < 0) { dw=-dw; dx=-dx; dy=-dy; dz=-dz; }             // 最短路径
+        double ang = 2.0 * acos(fmax(-1.0, fmin(1.0, dw)));
+        double sn  = sqrt(fmax(0.0, 1.0 - dw*dw));
+        double axx = sn>1e-6 ? dx/sn : 0.0;
+        double ayy = sn>1e-6 ? dy/sn : 0.0;
+        double azz = sn>1e-6 ? dz/sn : 0.0;
+        pqw=qw; pqx=qx; pqy=qy; pqz=qz;
 
-        // 2) 世界竖直轴
-        double ux = -m.gravity.x, uy = -m.gravity.y, uz = -m.gravity.z;
-        double un = sqrt(ux*ux + uy*uy + uz*uz);
-        if (un < 0.15) { ux = 0; uy = 1; uz = 0; un = 1; }
-        ux /= un; uy /= un; uz /= un;
+        // 2) 竖直轴 & 屏幕水平轴（v36 已验证的纯重力基，不依赖界面方向）
+        double ux=-m.gravity.x, uy=-m.gravity.y, uz=-m.gravity.z;
+        double un = sqrt(ux*ux+uy*uy+uz*uz);
+        if (un < 0.15) { ux=0; uy=1; uz=0; un=1; }
+        ux/=un; uy/=un; uz/=un;
 
-        // 3) 屏幕右轴 = up × 法线（法线=设备z）。只有平放退化时沿用上一帧。
-        double cx = uy, cy2 = -ux;
+        double yawAng = axx*ux + ayy*uy + azz*uz;          // 绕竖直轴的帧内角度
+        double cx = uy, cy2 = -ux;                          // 屏幕水平轴 = up × 法线
         double cn = sqrt(cx*cx + cy2*cy2);
-        if (cn > 0.15) { holdRX = cx/cn; holdRY = cy2/cn; }
+        double pitchAng;
+        if (cn > 0.15) { cx/=cn; cy2/=cn; holdRX=cx; holdRY=cy2; pitchAng = axx*cx + ayy*cy2; }
+        else           { pitchAng = axx*holdRX + ayy*holdRY; }
 
-        double yawRate   = -(wx*ux + wy*uy + wz*uz);
-        double pitchRate =  (wx*holdRX + wy*holdRY);
-
-        // 4) 低通 → 死区 → 积分
+        // 3) 折算速率 → 低通 → 死区（只滤静止抖动，无偏可漂） → 积分
+        double yawRate   = dt>1e-4 ? yawAng/dt   : 0.0;
+        double pitchRate = dt>1e-4 ? pitchAng/dt : 0.0;
         g_fYaw   += g_fRate * (yawRate   - g_fYaw);
         g_fPitch += g_fRate * (pitchRate - g_fPitch);
         if (fabs(g_fYaw)   < g_deadzone) g_fYaw   = 0.0;
@@ -361,11 +313,7 @@ static void gl_setCtx(id self, SEL _cmd, int ctx) {
 
 // ---------------- 视角取走（hook） ----------------
 static int hook_LookTake(float *x, float *y) {
-    double nowF = CFAbsoluteTimeGetCurrent();
-    if (g_lastFrameCall == 0.0 || nowF - g_lastFrameCall > 2.0) {
-        gl_log(@"[gyro] game start bias X=%.5f Y=%.5f Z=%.5f", g_bx, g_by, g_bz);
-    }
-    g_lastFrameCall = nowF;
+    g_lastFrameCall = CFAbsoluteTimeGetCurrent();
     fps_tick();
     if (!g_orig || (void *)g_orig == (void *)hook_LookTake) return 0;
     int ret = g_orig(x, y);
@@ -655,17 +603,6 @@ static void panel_build(UIWindowScene *scene) {
         forControlEvents:UIControlEventTouchUpInside];
     [g_panelBox addSubview:acct];
     y += 36;
-
-    UIButton *cal = [UIButton buttonWithType:UIButtonTypeSystem];
-    cal.frame = CGRectMake(20, y, 160, 26);
-    [cal setTitle:@"重新校准（静止2秒）" forState:UIControlStateNormal];
-    cal.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-    cal.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-    cal.tintColor = [UIColor colorWithRed:0.35 green:0.62 blue:1.0 alpha:1.0];
-    [cal addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { gyro_start_calib(); }]
-       forControlEvents:UIControlEventTouchUpInside];
-    [g_panelBox addSubview:cal];
-    y += 34;
 
     g_lbFps = gl_label(CGRectMake(20, y, w - 40, 22), 13, [UIColor colorWithWhite:0.6 alpha:1]);
     g_lbFps.text = @"—";
