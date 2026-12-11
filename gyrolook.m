@@ -102,7 +102,7 @@ static void load_config(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *p = cfg_path();
     if (![fm fileExistsAtPath:p]) {
-        NSString *def = @"config_version=6\n"
+        NSString *def = @"config_version=7\n"
                          "enabled=1\n"
                          "sensitivity=100\n"
                          "invert_x=0\n"
@@ -127,7 +127,7 @@ static void load_config(void) {
         kv[[line substringToIndex:eq.location]] = [line substringFromIndex:eq.location + 1];
     }
     int ver = kv[@"config_version"] ? [kv[@"config_version"] intValue] : 0;
-    if (ver < 6) {
+    if (ver < 7) {
         gl_log(@"[gyro] cfg v%d outdated -> regenerate", ver);
         [fm removeItemAtPath:p error:nil];
         load_config();
@@ -158,6 +158,14 @@ static void load_config(void) {
     if (mx > 0 && mx <= 200)   g_maxPerFrame = mx;
     NSMutableString *vs = [NSMutableString string];
     for (int i = 0; i < g_vehCount; i++) [vs appendFormat:@"%d%s", g_vehSet[i], i+1<g_vehCount ? "," : ""];
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:@"gyroLookEnabled"])     g_on      = [ud boolForKey:@"gyroLookEnabled"];
+    if ([ud objectForKey:@"gyroLookInvertX"])     g_invertX = [ud boolForKey:@"gyroLookInvertX"];
+    if ([ud objectForKey:@"gyroLookInvertY"])     g_invertY = [ud boolForKey:@"gyroLookInvertY"];
+    if ([ud objectForKey:@"gyroLookVehicle"])     g_vehicleOn = [ud boolForKey:@"gyroLookVehicle"];
+    double us = [ud doubleForKey:@"gyroLookSensitivity"];
+    if (us > 1.0 && us < 5000.0) g_sens = us;
+
     gl_log(@"[gyro] cfg: on=%d sens=%.1f invX=%d invY=%d dz=%.4f flt=%.2f max=%.1f vehOn=%d vehCtx=[%@]",
            (int)g_on, g_sens, (int)g_invertX, (int)g_invertY, g_deadzone, g_fRate, g_maxPerFrame,
            (int)g_vehicleOn, vs);
@@ -195,7 +203,7 @@ static void start_motion(void) {
             g_calSumX += wx; g_calSumY += wy; g_calSumZ += wz; g_calN++;
             if (g_calN >= GYRO_CAL_SAMPLES) {
                 double bx = g_calSumX/g_calN, by = g_calSumY/g_calN, bz = g_calSumZ/g_calN;
-                if (fabs(bx)<0.3 && fabs(by)<0.3 && fabs(bz)<0.3) {
+                if (fabs(bx)<0.1 && fabs(by)<0.1 && fabs(bz)<0.1) {
                     g_bx=bx; g_by=by; g_bz=bz;
                     gl_log(@"[gyro] bias X=%.5f Y=%.5f Z=%.5f", bx, by, bz);
                 } else {
@@ -209,6 +217,17 @@ static void start_motion(void) {
             return;
         }
         wx -= g_bx; wy -= g_by; wz -= g_bz;
+
+        // 零偏自适应：只在"不在游戏里"（2秒内没有帧调用）且设备基本静止时，
+        // 把零偏缓慢拉向真实值。游戏内完全冻结，绝不吸收慢速瞄准。
+        if (g_lastFrameCall == 0.0 || now - g_lastFrameCall > 2.0) {
+            double rx0 = m.rotationRate.x, ry0 = m.rotationRate.y, rz0 = m.rotationRate.z;
+            if (fabs(rx0) < 0.06 && fabs(ry0) < 0.06 && fabs(rz0) < 0.06) {
+                g_bx += 0.004 * (rx0 - g_bx);
+                g_by += 0.004 * (ry0 - g_by);
+                g_bz += 0.004 * (rz0 - g_bz);
+            }
+        }
 
         // 2) 世界竖直轴
         double ux = -m.gravity.x, uy = -m.gravity.y, uz = -m.gravity.z;
