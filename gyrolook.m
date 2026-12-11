@@ -220,36 +220,46 @@ static void start_motion(void) {
         wx -= g_bx; wy -= g_by; wz -= g_bz;
 
         // 零偏自适应（两段式）：
-        //  A. 启动器/过场/暂停（2秒无帧调用）：快收敛(τ≈0.4s)，但需连续静止0.3秒
-        //  B. 游戏内：极慢(τ≈20s)，且要求"非常静止 + 2秒没输出过视角"，绝不吸收慢速瞄准
+        //  A. 启动器/加载期：静止窗口采样——2秒内抖动方差足够小才设零偏，手抖时段直接忽略
+        //  B. 游戏内：缓慢校正温漂(τ≈4s)，只在"很静止 + 2秒没瞄准"时进行
         double rx0 = m.rotationRate.x, ry0 = m.rotationRate.y, rz0 = m.rotationRate.z;
         BOOL noFrame = (g_lastFrameCall == 0.0 || now - g_lastFrameCall > 2.0);
         if (noFrame) {
-            static double sT = 0; static int sN = 0;
+            static double sSumX=0,sSumY=0,sSumZ=0,sSqX=0,sSqY=0,sSqZ=0;
+            static int sN=0;
             if (fabs(rx0)<0.06 && fabs(ry0)<0.06 && fabs(rz0)<0.06) {
-                if (sN == 0) sT = now;
+                sSumX+=rx0; sSumY+=ry0; sSumZ+=rz0;
+                sSqX+=rx0*rx0; sSqY+=ry0*ry0; sSqZ+=rz0*rz0;
                 sN++;
-                if (now - sT >= 0.3) {
-                    g_bx += 0.02 * (rx0 - g_bx);
-                    g_by += 0.02 * (ry0 - g_by);
-                    g_bz += 0.02 * (rz0 - g_bz);
+                if (sN >= 240) {   // 约2秒
+                    double mx=sSumX/sN, my=sSumY/sN, mz=sSumZ/sN;
+                    double vx=sSqX/sN-mx*mx, vy=sSqY/sN-my*my, vz=sSqZ/sN-mz*mz;
+                    if (vx<0.0001 && vy<0.0001 && vz<0.0001) {   // std<0.01 rad/s：真静止
+                        g_bx=mx; g_by=my; g_bz=mz;
+                        gl_log(@"[gyro] snap bias X=%.5f Y=%.5f Z=%.5f (still)", mx,my,mz);
+                    }
+                    sSumX=sSumY=sSumZ=sSqX=sSqY=sSqZ=0; sN=0;
                 }
             } else {
-                sN = 0;
+                sSumX=sSumY=sSumZ=sSqX=sSqY=sSqZ=0; sN=0;
             }
         } else {
-            static double sT2 = 0; static int sN2 = 0;
-            BOOL veryStill = (fabs(rx0)<0.015 && fabs(ry0)<0.015 && fabs(rz0)<0.015);
+            BOOL veryStill = (fabs(rx0)<0.02 && fabs(ry0)<0.02 && fabs(rz0)<0.02);
+            static double sT2=0; static int sN2=0;
             if (veryStill && (now - g_lastLookT > 2.0)) {
-                if (sN2 == 0) sT2 = now;
+                if (sN2==0) sT2=now;
                 sN2++;
-                if (now - sT2 >= 2.0) {
-                    g_bx += 0.0004 * (rx0 - g_bx);
-                    g_by += 0.0004 * (ry0 - g_by);
-                    g_bz += 0.0004 * (rz0 - g_bz);
+                if (now-sT2 >= 1.0) {
+                    g_bx += 0.002*(rx0-g_bx);
+                    g_by += 0.002*(ry0-g_by);
+                    g_bz += 0.002*(rz0-g_bz);
                 }
             } else {
-                sN2 = 0;
+                sN2=0;
+            }
+            static double logT=0;
+            if (now-logT >= 30.0) { logT=now;
+                gl_log(@"[gyro] bias now X=%.5f Y=%.5f Z=%.5f (in-game)", g_bx,g_by,g_bz);
             }
         }
 
@@ -346,7 +356,11 @@ static void gl_setCtx(id self, SEL _cmd, int ctx) {
 
 // ---------------- 视角取走（hook） ----------------
 static int hook_LookTake(float *x, float *y) {
-    g_lastFrameCall = CFAbsoluteTimeGetCurrent();
+    double nowF = CFAbsoluteTimeGetCurrent();
+    if (g_lastFrameCall == 0.0 || nowF - g_lastFrameCall > 2.0) {
+        gl_log(@"[gyro] game start bias X=%.5f Y=%.5f Z=%.5f", g_bx, g_by, g_bz);
+    }
+    g_lastFrameCall = nowF;
     fps_tick();
     if (!g_orig || (void *)g_orig == (void *)hook_LookTake) return 0;
     int ret = g_orig(x, y);
