@@ -39,6 +39,7 @@ static int gl_is_vehicle_ctx(int ctx) {
     for (int i = 0; i < g_vehCount; i++) if (g_vehSet[i] == ctx) return 1;
     return 0;
 }
+static double g_lastLookT = 0;      // 最后一次产生视角输出的时间
 static double g_lastFrameCall = 0;
 static volatile int g_gameLaunched = 0;
 
@@ -102,7 +103,7 @@ static void load_config(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *p = cfg_path();
     if (![fm fileExistsAtPath:p]) {
-        NSString *def = @"config_version=7\n"
+        NSString *def = @"config_version=8\n"
                          "enabled=1\n"
                          "sensitivity=100\n"
                          "invert_x=0\n"
@@ -127,7 +128,7 @@ static void load_config(void) {
         kv[[line substringToIndex:eq.location]] = [line substringFromIndex:eq.location + 1];
     }
     int ver = kv[@"config_version"] ? [kv[@"config_version"] intValue] : 0;
-    if (ver < 7) {
+    if (ver < 8) {
         gl_log(@"[gyro] cfg v%d outdated -> regenerate", ver);
         [fm removeItemAtPath:p error:nil];
         load_config();
@@ -203,7 +204,7 @@ static void start_motion(void) {
             g_calSumX += wx; g_calSumY += wy; g_calSumZ += wz; g_calN++;
             if (g_calN >= GYRO_CAL_SAMPLES) {
                 double bx = g_calSumX/g_calN, by = g_calSumY/g_calN, bz = g_calSumZ/g_calN;
-                if (fabs(bx)<0.1 && fabs(by)<0.1 && fabs(bz)<0.1) {
+                if (fabs(bx)<0.05 && fabs(by)<0.05 && fabs(bz)<0.05) {
                     g_bx=bx; g_by=by; g_bz=bz;
                     gl_log(@"[gyro] bias X=%.5f Y=%.5f Z=%.5f", bx, by, bz);
                 } else {
@@ -218,14 +219,37 @@ static void start_motion(void) {
         }
         wx -= g_bx; wy -= g_by; wz -= g_bz;
 
-        // 零偏自适应：只在"不在游戏里"（2秒内没有帧调用）且设备基本静止时，
-        // 把零偏缓慢拉向真实值。游戏内完全冻结，绝不吸收慢速瞄准。
-        if (g_lastFrameCall == 0.0 || now - g_lastFrameCall > 2.0) {
-            double rx0 = m.rotationRate.x, ry0 = m.rotationRate.y, rz0 = m.rotationRate.z;
-            if (fabs(rx0) < 0.06 && fabs(ry0) < 0.06 && fabs(rz0) < 0.06) {
-                g_bx += 0.004 * (rx0 - g_bx);
-                g_by += 0.004 * (ry0 - g_by);
-                g_bz += 0.004 * (rz0 - g_bz);
+        // 零偏自适应（两段式）：
+        //  A. 启动器/过场/暂停（2秒无帧调用）：快收敛(τ≈0.4s)，但需连续静止0.3秒
+        //  B. 游戏内：极慢(τ≈20s)，且要求"非常静止 + 2秒没输出过视角"，绝不吸收慢速瞄准
+        double rx0 = m.rotationRate.x, ry0 = m.rotationRate.y, rz0 = m.rotationRate.z;
+        BOOL noFrame = (g_lastFrameCall == 0.0 || now - g_lastFrameCall > 2.0);
+        if (noFrame) {
+            static double sT = 0; static int sN = 0;
+            if (fabs(rx0)<0.06 && fabs(ry0)<0.06 && fabs(rz0)<0.06) {
+                if (sN == 0) sT = now;
+                sN++;
+                if (now - sT >= 0.3) {
+                    g_bx += 0.02 * (rx0 - g_bx);
+                    g_by += 0.02 * (ry0 - g_by);
+                    g_bz += 0.02 * (rz0 - g_bz);
+                }
+            } else {
+                sN = 0;
+            }
+        } else {
+            static double sT2 = 0; static int sN2 = 0;
+            BOOL veryStill = (fabs(rx0)<0.015 && fabs(ry0)<0.015 && fabs(rz0)<0.015);
+            if (veryStill && (now - g_lastLookT > 2.0)) {
+                if (sN2 == 0) sT2 = now;
+                sN2++;
+                if (now - sT2 >= 2.0) {
+                    g_bx += 0.0004 * (rx0 - g_bx);
+                    g_by += 0.0004 * (ry0 - g_by);
+                    g_bz += 0.0004 * (rz0 - g_bz);
+                }
+            } else {
+                sN2 = 0;
             }
         }
 
@@ -345,6 +369,7 @@ static int hook_LookTake(float *x, float *y) {
 
     *x += (float)dx;
     *y += (float)dy;
+    g_lastLookT = CFAbsoluteTimeGetCurrent();
     return 1;
 }
 
@@ -741,6 +766,8 @@ __attribute__((constructor))
 static void gyrolook_init(void) {
     gl_log(@"[gyrolook] dylib loaded (constructor) — Gyro Look by QiMing × DSH");
 
+    load_config();          // 面板建成(约0.3s)之前就读完配置，齿轮打开就是你的设置
+
     dispatch_source_t bt = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                   dispatch_get_main_queue());
     if (bt) {
@@ -780,7 +807,6 @@ static void gyrolook_init(void) {
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        load_config();
         install_hook();
         start_motion();
 
