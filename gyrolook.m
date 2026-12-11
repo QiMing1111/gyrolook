@@ -30,6 +30,8 @@ static volatile int g_autoGuest = 2;    // 0关 1仅无token 2全部自动跳过
 static volatile int g_manualOpen = 0;
 static __weak id  g_launcherVC = nil;
 static char g_panelDoneKey;
+static volatile int g_touchGate = 1;      // 1=手指在屏上才输出（防漂移），0=始终输出
+static volatile int g_touchCount = 0;      // 当前屏幕上的手指数
 static volatile int g_vehicleOn = 1;      // 载具内是否启用陀螺仪（面板开关）
 static int g_vehSet[16];                       // 视为"载具"的上下文集合
 static int g_vehCount = 0;
@@ -103,7 +105,7 @@ static void load_config(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *p = cfg_path();
     if (![fm fileExistsAtPath:p]) {
-        NSString *def = @"config_version=8\n"
+        NSString *def = @"config_version=9\n"
                          "enabled=1\n"
                          "sensitivity=100\n"
                          "invert_x=0\n"
@@ -112,6 +114,7 @@ static void load_config(void) {
                          "filter=0.55\n"
                          "max_per_frame=20\n"
                          "auto_guest=2\n"
+                         "touch_gate=1\n"
                          "vehicle_ctxs=2,4,5\n"
                          "vehicle_gyro=1\n"
                          "fps_log=1\n"
@@ -128,13 +131,14 @@ static void load_config(void) {
         kv[[line substringToIndex:eq.location]] = [line substringFromIndex:eq.location + 1];
     }
     int ver = kv[@"config_version"] ? [kv[@"config_version"] intValue] : 0;
-    if (ver < 8) {
+    if (ver < 9) {
         gl_log(@"[gyro] cfg v%d outdated -> regenerate", ver);
         [fm removeItemAtPath:p error:nil];
         load_config();
         return;
     }
     if (kv[@"auto_guest"])     g_autoGuest = ([kv[@"auto_guest"] intValue]);
+    if (kv[@"touch_gate"])     g_touchGate = ([kv[@"touch_gate"] intValue] != 0);
     if (kv[@"vehicle_ctxs"]) {
         g_vehCount = 0;
         for (NSString *part in [kv[@"vehicle_ctxs"] componentsSeparatedByString:@","]) {
@@ -164,6 +168,7 @@ static void load_config(void) {
     if ([ud objectForKey:@"gyroLookInvertX"])     g_invertX = [ud boolForKey:@"gyroLookInvertX"];
     if ([ud objectForKey:@"gyroLookInvertY"])     g_invertY = [ud boolForKey:@"gyroLookInvertY"];
     if ([ud objectForKey:@"gyroLookVehicle"])     g_vehicleOn = [ud boolForKey:@"gyroLookVehicle"];
+    if ([ud objectForKey:@"gyroLookTouchGate"])   g_touchGate = [ud boolForKey:@"gyroLookTouchGate"];
     double us = [ud doubleForKey:@"gyroLookSensitivity"];
     if (us > 1.0 && us < 5000.0) g_sens = us;
 
@@ -366,6 +371,7 @@ static int hook_LookTake(float *x, float *y) {
     int ret = g_orig(x, y);
     if (!g_on || !x || !y) return ret;
     if (!g_vehicleOn && gl_is_vehicle_ctx(g_lastCtx)) return ret;   // 载具内关闭
+    if (g_touchGate && g_touchCount <= 0) return ret;                // 没碰屏 → 不输出（漂移不可见）
 
     double cy, cp;
     os_unfair_lock_lock(&g_lock);
@@ -441,7 +447,7 @@ static void gl_manual_account(void);   // 前置声明：面板按钮要用
 static UIWindow *g_panelWin = nil;
 static UIView   *g_panelBox = nil;
 static UIButton *g_gear = nil;
-static UISwitch *g_swEnable = nil, *g_swInvX = nil, *g_swInvY = nil, *g_swVeh = nil;
+static UISwitch *g_swEnable = nil, *g_swInvX = nil, *g_swInvY = nil, *g_swVeh = nil, *g_swTouch = nil;
 static UISlider *g_slSens = nil;
 static UILabel  *g_lbSens = nil, *g_lbFps = nil;
 static BOOL      g_panelBuilt = NO;
@@ -461,6 +467,7 @@ static void panel_apply(void) {
     g_invertX = g_swInvX.isOn;
     g_invertY = g_swInvY.isOn;
     g_vehicleOn = g_swVeh.isOn;
+    g_touchGate = g_swTouch.isOn;
     g_sens    = g_slSens.value;
     g_lbSens.text = [NSString stringWithFormat:@"灵敏度   %.0f", g_sens];
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
@@ -468,6 +475,7 @@ static void panel_apply(void) {
     [d setBool:g_invertX forKey:@"gyroLookInvertX"];
     [d setBool:g_invertY forKey:@"gyroLookInvertY"];
     [d setBool:g_vehicleOn forKey:@"gyroLookVehicle"];
+    [d setBool:g_touchGate forKey:@"gyroLookTouchGate"];
     [d setDouble:g_sens  forKey:@"gyroLookSensitivity"];
 }
 
@@ -480,6 +488,7 @@ static void panel_toggle(void) {
         g_swInvX.on   = g_invertX;
         g_swInvY.on   = g_invertY;
         g_swVeh.on    = g_vehicleOn;
+        g_swTouch.on  = g_touchGate;
         g_slSens.value = (float)g_sens;
         g_lbSens.text = [NSString stringWithFormat:@"灵敏度   %.0f", g_sens];
     }
@@ -629,6 +638,13 @@ static void panel_build(UIWindowScene *scene) {
     [g_panelBox addSubview:l4]; [g_panelBox addSubview:g_swVeh];
     y += 40;
 
+    UILabel *l5 = gl_label(CGRectMake(20, y + 4, 140, 24), 15, dim); l5.text = @"按住屏幕才生效";
+    g_swTouch = [[UISwitch alloc] initWithFrame:CGRectMake(w - 71, y, 51, 31)];
+    [g_swTouch addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) { panel_apply(); }]
+         forControlEvents:UIControlEventValueChanged];
+    [g_panelBox addSubview:l5]; [g_panelBox addSubview:g_swTouch];
+    y += 40;
+
     UIButton *acct = [UIButton buttonWithType:UIButtonTypeSystem];
     acct.frame = CGRectMake(20, y, 160, 26);
     [acct setTitle:@"打开账号面板" forState:UIControlStateNormal];
@@ -757,12 +773,39 @@ static void gl_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (g_panelWin) g_panelWin.hidden = NO;
 }
 
+static void (*g_origTouchesBegan)(id, SEL, id, id);
+static void (*g_origTouchesEnded)(id, SEL, id, id);
+static void (*g_origTouchesCancelled)(id, SEL, id, id);
+
+static void gl_touchesBegan(id self, SEL _cmd, id ts, id ev) {
+    if (g_origTouchesBegan) g_origTouchesBegan(self, _cmd, ts, ev);
+    g_touchCount++;
+}
+static void gl_touchesEnded(id self, SEL _cmd, id ts, id ev) {
+    if (g_origTouchesEnded) g_origTouchesEnded(self, _cmd, ts, ev);
+    if (g_touchCount > 0) g_touchCount--;
+}
+static void gl_touchesCancelled(id self, SEL _cmd, id ts, id ev) {
+    if (g_origTouchesCancelled) g_origTouchesCancelled(self, _cmd, ts, ev);
+    if (g_touchCount > 0) g_touchCount--;
+}
+
 static void install_overlay_hooks(void) {
+    static int done = 0;
+    if (done) return;
     Class oc = NSClassFromString(@"TCOverlay");
     if (!oc) { return; }
     Method ms = class_getInstanceMethod(oc, @selector(setContext:));
     if (ms) g_origSetCtx = (void (*)(id, SEL, int))method_setImplementation(ms, (IMP)gl_setCtx);
-    gl_log(@"[ctx] overlay hook: setContext=%d", ms != NULL);
+    Method tb = class_getInstanceMethod(oc, @selector(touchesBegan:withEvent:));
+    if (tb) g_origTouchesBegan = (void (*)(id, SEL, id, id))method_setImplementation(tb, (IMP)gl_touchesBegan);
+    Method te = class_getInstanceMethod(oc, @selector(touchesEnded:withEvent:));
+    if (te) g_origTouchesEnded = (void (*)(id, SEL, id, id))method_setImplementation(te, (IMP)gl_touchesEnded);
+    Method tc = class_getInstanceMethod(oc, @selector(touchesCancelled:withEvent:));
+    if (tc) g_origTouchesCancelled = (void (*)(id, SEL, id, id))method_setImplementation(tc, (IMP)gl_touchesCancelled);
+    done = 1;
+    gl_log(@"[ctx] overlay hooks: setContext=%d touches=%d/%d/%d",
+           ms != NULL, tb != NULL, te != NULL, tc != NULL);
 }
 
 static void install_launcher_hooks(void) {
