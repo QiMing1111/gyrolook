@@ -44,7 +44,9 @@ static double g_lastLookT = 0;      // 最后一次产生视角输出的时间
 static double g_lastFrameCall = 0;
 static volatile int g_gameLaunched = 0;
 
+#define GYRO_PULL 0.012                        // 姿态拉回系数（每帧）
 static double g_yaw = 0, g_pitch = 0;          // 每帧被取走的累积角(rad)
+static double g_attYaw = 0, g_attPitch = 0;    // 姿态参考累积角（漂移基准）
 static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
 static double g_lastT = 0;
 
@@ -225,24 +227,40 @@ static void start_motion(void) {
         if (un < 0.15) { ux=0; uy=1; uz=0; un=1; }
         ux/=un; uy/=un; uz/=un;
 
-        double yawAng = (axx*ux + ayy*uy + azz*uz) * ang;   // 绕竖直轴的帧内角度（轴×角）
         double cx = uy, cy2 = -ux;                          // 屏幕水平轴 = up × 法线
         double cn = sqrt(cx*cx + cy2*cy2);
-        double pitchAng;
-        if (cn > 0.15) { cx/=cn; cy2/=cn; holdRX=cx; holdRY=cy2; pitchAng = (axx*cx + ayy*cy2) * ang; }
-        else           { pitchAng = (axx*holdRX + ayy*holdRY) * ang; }
+        if (cn > 0.15) { cx/=cn; cy2/=cn; holdRX=cx; holdRY=cy2; }
+        else           { cx=holdRX; cy2=holdRY; }
 
-        // 3) 折算速率 → 低通 → 死区（只滤静止抖动，无偏可漂） → 积分
-        double yawRate   = dt>1e-4 ? yawAng/dt   : 0.0;
-        double pitchRate = dt>1e-4 ? pitchAng/dt : 0.0;
+        // 3A) 连续角速度（手感来源，同 v36）
+        double wxx=m.rotationRate.x, wyy=m.rotationRate.y, wzz=m.rotationRate.z;
+        double yawRate   = -(wxx*ux + wyy*uy + wzz*uz);
+        double pitchRate =  (wxx*cx + wyy*cy2);
+
+        // 3B) 绝对姿态增量（漂移基准，轴×角，已数值验证）
+        double yawAng   = -(axx*ux + ayy*uy + azz*uz) * ang;   // 与速率路径同号（v36 用 -(w·up)）
+        double pitchAng = (axx*cx + ayy*cy2) * ang;
+
+        // 4A) 速率：低通 → 死区（只滤静止抖动）
         g_fYaw   += g_fRate * (yawRate   - g_fYaw);
         g_fPitch += g_fRate * (pitchRate - g_fPitch);
         if (fabs(g_fYaw)   < g_deadzone) g_fYaw   = 0.0;
         if (fabs(g_fPitch) < g_deadzone) g_fPitch = 0.0;
 
+        // 4B) 积分 + 姿态慢拉回（互补）
         os_unfair_lock_lock(&g_lock);
         g_yaw   += g_fYaw   * dt;
         g_pitch += g_fPitch * dt;
+        if (fabs(yawAng) + fabs(pitchAng) > 0.15) {          // 参考系跳变：重新对齐，不注入运动
+            g_attYaw = g_yaw; g_attPitch = g_pitch;
+            static int jlog = 0;
+            if (!jlog) { jlog = 1; gl_log(@"[gyro] attitude jump -> resync"); }
+        } else {
+            g_attYaw   += yawAng;
+            g_attPitch += pitchAng;
+            g_yaw   += GYRO_PULL * (g_attYaw   - g_yaw);
+            g_pitch += GYRO_PULL * (g_attPitch - g_pitch);
+        }
         os_unfair_lock_unlock(&g_lock);
     }];
 }
@@ -312,19 +330,31 @@ static void gl_setCtx(id self, SEL _cmd, int ctx) {
 }
 
 // ---------------- 视角取走（hook） ----------------
+static void gl_reset_acc(void) {
+    os_unfair_lock_lock(&g_lock);
+    g_yaw = 0.0; g_pitch = 0.0;
+    g_attYaw = 0.0; g_attPitch = 0.0;
+    g_fYaw = 0.0; g_fPitch = 0.0;
+    os_unfair_lock_unlock(&g_lock);
+}
+
 static int hook_LookTake(float *x, float *y) {
-    g_lastFrameCall = CFAbsoluteTimeGetCurrent();
+    double nowF = CFAbsoluteTimeGetCurrent();
+    if (g_lastFrameCall == 0.0 || nowF - g_lastFrameCall > 2.0) gl_reset_acc();  // 长时间无帧：清零，避免一次性灌入
+    g_lastFrameCall = nowF;
     fps_tick();
     if (!g_orig || (void *)g_orig == (void *)hook_LookTake) return 0;
     int ret = g_orig(x, y);
     if (!g_on || !x || !y) return ret;
-    if (!g_vehicleOn && gl_is_vehicle_ctx(g_lastCtx)) return ret;   // 载具内关闭
-    if (g_touchGate && g_touchCount <= 0) return ret;                // 没碰屏 → 不输出（漂移不可见）
+    if (!g_vehicleOn && gl_is_vehicle_ctx(g_lastCtx)) { gl_reset_acc(); return ret; }   // 载具内关闭
+    if (g_touchGate && g_touchCount <= 0) { gl_reset_acc(); return ret; }               // 没碰屏 → 不输出
 
     double cy, cp;
     os_unfair_lock_lock(&g_lock);
     cy = g_yaw;   g_yaw   = 0.0;
     cp = g_pitch; g_pitch = 0.0;
+    g_attYaw   -= cy;          // 参考系同步扣减，保持相对一致
+    g_attPitch -= cp;
     os_unfair_lock_unlock(&g_lock);
 
     if (cy == 0.0 && cp == 0.0) return ret;
