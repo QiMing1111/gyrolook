@@ -17,6 +17,7 @@
 #import <dlfcn.h>
 #import <os/lock.h>
 #import <math.h>
+#include <unistd.h>
 #import <string.h>
 #import <stdarg.h>
 #import <stdio.h>
@@ -57,6 +58,8 @@ static double g_maxPerFrame = 20.0;
 
 static double g_bx = 0, g_by = 0, g_bz = 0;    // 设备三轴零偏
 static volatile int g_calibrating = 0;
+static double g_startWait = 2.0;           // 开始游戏前的强制校准等待（秒，0=关）
+static UIWindow *g_waitWin = nil;
 static int    g_calN = 0;
 static double g_calSumX = 0, g_calSumY = 0, g_calSumZ = 0;
 
@@ -155,6 +158,8 @@ static void load_config(void) {
     if (z >= 0 && z < 1)       g_deadzone = z;
     double fl = kv[@"filter"] ? [kv[@"filter"] doubleValue] : -1;
     if (fl > 0.05 && fl <= 1)  g_fRate = fl;
+    double sw = kv[@"start_wait"] ? [kv[@"start_wait"] doubleValue] : -1;
+    if (sw >= 0 && sw <= 10)   g_startWait = sw;
     double mx = kv[@"max_per_frame"] ? [kv[@"max_per_frame"] doubleValue] : -1;
     if (mx > 0 && mx <= 200)   g_maxPerFrame = mx;
     NSMutableString *vs = [NSMutableString string];
@@ -748,6 +753,38 @@ static void (*g_origVDA)(id, SEL, BOOL);
 static void gl_launch(id self, SEL _cmd, id sender) {
     g_gameLaunched = 1;
     if (g_panelWin) { g_panelWin.hidden = YES; if (g_panelBox) g_panelBox.hidden = YES; }
+
+    if (g_startWait > 0.1) {
+        gyro_start_calib();                                   // 这 2 秒正好用来校准
+        UIWindowScene *scene = nil;
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if ([sc isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)sc; break; }
+        }
+        if (scene) {
+            UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
+            w.frame = scene.coordinateSpace.bounds;
+            w.windowLevel = UIWindowLevelAlert + 2;
+            w.backgroundColor = [UIColor blackColor];
+            UILabel *lb = [[UILabel alloc] initWithFrame:w.bounds];
+            lb.textAlignment = NSTextAlignmentCenter;
+            lb.numberOfLines = 0;
+            lb.textColor = [UIColor whiteColor];
+            lb.font = [UIFont systemFontOfSize:30 weight:UIFontWeightSemibold];
+            lb.text = [NSString stringWithFormat:@"校准中… %.0f 秒\n请保持平板静止", g_startWait];
+            [w addSubview:lb];
+            w.hidden = NO;
+            g_waitWin = w;
+            gl_log(@"[gyro] BUILD v45.1 | hold on %.1fs, calibrating before launch", g_startWait);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(g_startWait * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                g_waitWin.hidden = YES;
+                g_waitWin = nil;
+                gl_log(@"[gyro] calibration wait done -> launching");
+                if (g_origLaunch) g_origLaunch(self, _cmd, sender);
+            });
+            return;
+        }
+    }
     if (g_origLaunch) g_origLaunch(self, _cmd, sender);
 }
 static void gl_viewDidAppear(id self, SEL _cmd, BOOL animated) {
@@ -778,7 +815,7 @@ static void install_launcher_hooks(void) {
 // ---------------- 启动 ----------------
 __attribute__((constructor))
 static void gyrolook_init(void) {
-    gl_log(@"[gyrolook] dylib loaded (constructor) — Gyro Look by QiMing × DSH");
+    gl_log(@"[gyrolook] BUILD v45.1 | dylib loaded (constructor) — Gyro Look by QiMing × DSH");
 
     load_config();          // 面板建成(约0.3s)之前就读完配置，齿轮打开就是你的设置
 
