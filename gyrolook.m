@@ -238,7 +238,7 @@ static void start_motion(void) {
         double pitchRate =  (wxx*cx + wyy*cy2);
 
         // 3B) 绝对姿态增量（漂移基准，轴×角，已数值验证）
-        double yawAng   = -(axx*ux + ayy*uy + azz*uz) * ang;   // 与速率路径同号（v36 用 -(w·up)）
+        double yawAng   = (axx*ux + ayy*uy + azz*uz) * ang;    // 与速率路径物理同向（v43.1 实测正确）
         double pitchAng = (axx*cx + ayy*cy2) * ang;
 
         // 4A) 速率：低通 → 死区（只滤静止抖动）
@@ -246,6 +246,18 @@ static void start_motion(void) {
         g_fPitch += g_fRate * (pitchRate - g_fPitch);
         if (fabs(g_fYaw)   < g_deadzone) g_fYaw   = 0.0;
         if (fabs(g_fPitch) < g_deadzone) g_fPitch = 0.0;
+
+        // 符号自检：两路应同号（点积 > 0）。只在有真实运动时累计。
+        {
+            static double sd = 0; static int sn2 = 0; static int done = 0;
+            if (!done) {
+                double aYawRate = dt>1e-4 ? yawAng/dt : 0.0;
+                if (fabs(aYawRate) > 0.02 && fabs(yawRate) > 0.02) {
+                    sd += yawRate * aYawRate; sn2++;
+                    if (sn2 >= 300) { done = 1; gl_log(@"[gyro] sign check %s (%.3f)", sd > 0 ? "OK" : "MISMATCH", sd); }
+                }
+            }
+        }
 
         // 4B) 积分 + 姿态慢拉回（互补）
         os_unfair_lock_lock(&g_lock);
