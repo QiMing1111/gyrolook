@@ -17,6 +17,7 @@
 #import <dlfcn.h>
 #import <os/lock.h>
 #import <math.h>
+#include <unistd.h>
 #import <string.h>
 #import <stdarg.h>
 #import <stdio.h>
@@ -57,6 +58,8 @@ static double g_maxPerFrame = 20.0;
 
 static double g_bx = 0, g_by = 0, g_bz = 0;    // 设备三轴零偏
 static volatile int g_calibrating = 0;
+static volatile int g_forceWaitDone = 0;   // 本次进入游戏是否已经等过
+static double g_startWait = 2.0;           // 强制等待秒数（0=关）
 static int    g_calN = 0;
 static double g_calSumX = 0, g_calSumY = 0, g_calSumZ = 0;
 
@@ -155,6 +158,8 @@ static void load_config(void) {
     if (z >= 0 && z < 1)       g_deadzone = z;
     double fl = kv[@"filter"] ? [kv[@"filter"] doubleValue] : -1;
     if (fl > 0.05 && fl <= 1)  g_fRate = fl;
+    double sw = kv[@"start_wait"] ? [kv[@"start_wait"] doubleValue] : -1;
+    if (sw >= 0 && sw <= 10)   g_startWait = sw;
     double mx = kv[@"max_per_frame"] ? [kv[@"max_per_frame"] doubleValue] : -1;
     if (mx > 0 && mx <= 200)   g_maxPerFrame = mx;
     NSMutableString *vs = [NSMutableString string];
@@ -359,6 +364,16 @@ static int hook_LookTake(float *x, float *y) {
     double nowF = CFAbsoluteTimeGetCurrent();
     if (g_lastFrameCall == 0.0 || nowF - g_lastFrameCall > 2.0) {
         gl_log(@"[gyro] game start bias X=%.5f Y=%.5f Z=%.5f", g_bx, g_by, g_bz);
+    }
+    // 每次进入游戏：重启校准窗口并强制等待，让零偏在游戏开始前采样完成
+    if (!g_forceWaitDone) {
+        g_forceWaitDone = 1;
+        if (g_startWait > 0.1) {
+            gyro_start_calib();
+            gl_log(@"[gyro] start wait %.1fs (recalibrating, keep still)", g_startWait);
+            usleep((useconds_t)(g_startWait * 1000000.0));
+            gl_log(@"[gyro] start wait done");
+        }
     }
     g_lastFrameCall = nowF;
     fps_tick();
@@ -751,7 +766,8 @@ static void gl_launch(id self, SEL _cmd, id sender) {
     if (g_origLaunch) g_origLaunch(self, _cmd, sender);
 }
 static void gl_viewDidAppear(id self, SEL _cmd, BOOL animated) {
-    g_launcherVC = self;                       // 记住启动器实例，供"手动打开账号面板"用
+    g_launcherVC = self;
+    g_forceWaitDone = 0;                     // 回到启动器：下次进游戏再等一次                       // 记住启动器实例，供"手动打开账号面板"用
     if (g_origVDA) g_origVDA(self, _cmd, animated);
     g_gameLaunched = 0;
     if (g_panelWin) g_panelWin.hidden = NO;
